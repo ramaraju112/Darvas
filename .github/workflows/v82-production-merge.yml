@@ -1,0 +1,529 @@
+
+name: V8.2 Production Merge
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type MERGE to authorize production update"
+        required: true
+        default: "PREVIEW"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v82-full-market-import
+  cancel-in-progress: false
+
+jobs:
+  production-merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_BUCKET_NAME: ${{ secrets.OCI_BUCKET_NAME }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      CONFIRM: ${{ inputs.confirm }}
+
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install oci==2.193.0 pandas==3.1.1 pandas-market-calendars==5.7.0
+
+      - name: Validate and merge staged market data
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import gzip
+          import math
+          import hashlib
+          import sqlite3
+          import datetime
+          import oci
+          import pandas as pd
+          import pandas_market_calendars as mcal
+
+          config = {
+              "region": os.environ["OCI_REGION"].strip(),
+              "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+              "user": os.environ["OCI_USER_OCID"].strip(),
+              "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+              "key_content": os.environ["OCI_PRIVATE_KEY"].strip().replace("\\n", "\n")
+          }
+
+          oci.config.validate_config(config)
+
+          client = oci.object_storage.ObjectStorageClient(
+              config, timeout=(30, 300)
+          )
+
+          ns = os.environ["OCI_NAMESPACE"].strip()
+          bucket = os.environ["OCI_BUCKET_NAME"].strip()
+
+          production = "snapshots/darvas.db"
+
+          original = client.head_object(
+              ns, bucket, production
+          ).headers["etag"]
+
+          now = pd.Timestamp.now(tz="UTC")
+
+          schedule = mcal.get_calendar("NYSE").schedule(
+              start_date=(now-pd.Timedelta(days=30)).date(),
+              end_date=now.date()
+          )
+
+          target = schedule[
+              schedule.market_close <= now
+          ].index[-1].strftime("%Y-%m-%d")
+
+          print("Target trading session:", target)
+
+          print("Searching for validated staged imports...")
+
+          objects = oci.pagination.list_call_get_all_results(
+              client.list_objects,
+              ns,
+              bucket,
+              prefix="staging/v82/",
+              fields="name,timeCreated"
+          ).data.objects
+
+          candidates = []
+
+          for obj in objects:
+              if not obj.name.endswith("/manifest.json"):
+                  continue
+
+              raw = client.get_object(
+                  ns, bucket, obj.name
+              ).data.content
+
+              report = json.loads(raw)
+
+              if (
+                  report.get("status") == "STAGED"
+                  and report.get("coverage_target_met") is True
+                  and report.get("freshness_percent", 0) >= 99
+                  and report.get("base_etag") == original
+                  and report.get("target_session") == target
+                  and report.get("database_integrity") == "OK"
+                  and report.get("production_unchanged") is True
+              ):
+                  candidates.append((obj, report))
+
+          if not candidates:
+              raise SystemExit(
+                  "No valid current-session staged import "
+                  "matches the production database."
+              )
+
+          obj, manifest = max(
+              candidates,
+              key=lambda item: item[0].time_created
+          )
+
+          print("Selected manifest:", obj.name)
+          print("Session:", manifest["target_session"])
+          print("Reported coverage:",
+                manifest["freshness_percent"])
+          print("Incremental files:",
+                len(manifest["incremental_objects"]))
+
+          print("Downloading production database...")
+
+          response = client.get_object(
+              ns, bucket, production,
+              if_match=original
+          )
+
+          with open("original.db", "wb") as f:
+              for chunk in response.data.raw.stream(
+                  1024 * 1024,
+                  decode_content=False
+              ):
+                  f.write(chunk)
+
+          print("Downloaded bytes:",
+                os.path.getsize("original.db"))
+
+          source = sqlite3.connect(
+              "file:original.db?mode=ro",
+              uri=True
+          )
+
+          if source.execute(
+              "PRAGMA quick_check"
+          ).fetchall() != [("ok",)]:
+              raise RuntimeError(
+                  "Original database integrity failed"
+              )
+
+          db = sqlite3.connect("merged.db")
+          source.backup(db)
+          source.close()
+
+          before = db.execute(
+              "SELECT COUNT(*) FROM bars"
+          ).fetchone()[0]
+
+          if before != manifest["records_before"]:
+              raise RuntimeError(
+                  "Manifest baseline record count mismatch"
+              )
+
+          eligible = {
+              row[0] for row in db.execute("""
+                  SELECT symbol
+                  FROM market_universe
+                  WHERE active=1 AND eligible=1
+              """)
+          }
+
+          if len(eligible) != manifest["eligible_symbols"]:
+              raise RuntimeError(
+                  "Eligible universe mismatch"
+              )
+
+          if not eligible:
+              raise RuntimeError("Empty eligible universe")
+
+          prefix = obj.name.rsplit("/", 1)[0] + "/"
+
+          inserted = 0
+          seen_objects = set()
+          seen_records = set()
+
+          for item in manifest["incremental_objects"]:
+
+              key = item["object"]
+
+              if not key.startswith(prefix):
+                  raise RuntimeError(
+                      "Unexpected incremental object path"
+                  )
+
+              if key in seen_objects:
+                  raise RuntimeError(
+                      "Duplicate incremental object"
+                  )
+
+              seen_objects.add(key)
+
+              payload = client.get_object(
+                  ns, bucket, key
+              ).data.content
+
+              if len(payload) != item["bytes"]:
+                  raise RuntimeError(
+                      "Incremental file size mismatch"
+                  )
+
+              checksum = hashlib.sha256(
+                  payload
+              ).hexdigest()
+
+              if checksum != item["sha256"]:
+                  raise RuntimeError(
+                      "Checksum mismatch: " + key
+                  )
+
+              document = json.loads(
+                  gzip.decompress(payload)
+              )
+
+              if (
+                  document.get("schema_version") != 1
+                  or document.get("source") != "Yahoo Finance"
+                  or document.get("base_etag") != original
+                  or document.get("target_session") != target
+                  or document.get("columns") != [
+                      "symbol", "day", "open", "high",
+                      "low", "close", "volume"
+                  ]
+              ):
+                  raise RuntimeError(
+                      "Incremental metadata mismatch"
+                  )
+
+              records = document["records"]
+
+              if len(records) != item["records"]:
+                  raise RuntimeError(
+                      "Incremental record count mismatch"
+                  )
+
+              for record in records:
+
+                  symbol, day, o, h, l, c, v = record
+
+                  if symbol not in eligible:
+                      raise RuntimeError(
+                          "Unexpected stock: " + symbol
+                      )
+
+                  parsed_day = datetime.date.fromisoformat(day)
+
+                  if (
+                      parsed_day.isoformat() != day
+                      or day > target
+                  ):
+                      raise RuntimeError(
+                          "Invalid trading date"
+                      )
+
+                  if (
+                      not all(
+                          math.isfinite(x)
+                          for x in [o,h,l,c,v]
+                      )
+                      or min(o,h,l,c) <= 0
+                      or v < 0
+                      or h < max(o,l,c)
+                      or l > min(o,h,c)
+                  ):
+                      raise RuntimeError(
+                          "Invalid price record: " + symbol
+                      )
+
+                  identity = (symbol, day)
+
+                  if identity in seen_records:
+                      raise RuntimeError(
+                          "Duplicate staged record"
+                      )
+
+                  seen_records.add(identity)
+
+              changes_before = db.total_changes
+
+              db.executemany("""
+                  INSERT OR IGNORE INTO bars
+                  (symbol,day,open,high,low,close,volume)
+                  VALUES (?,?,?,?,?,?,?)
+              """, records)
+
+              inserted += (
+                  db.total_changes - changes_before
+              )
+
+              db.commit()
+
+              print("Merged:", key,
+                    "Records:", len(records))
+
+          after = db.execute(
+              "SELECT COUNT(*) FROM bars"
+          ).fetchone()[0]
+
+          if (
+              after != before + inserted
+              or inserted != manifest["new_records"]
+              or after != manifest["records_after"]
+          ):
+              raise RuntimeError(
+                  "Final record count mismatch"
+              )
+
+          total = len(eligible)
+
+          fresh = db.execute("""
+              SELECT COUNT(*)
+              FROM market_universe u
+              WHERE u.active=1 AND u.eligible=1
+              AND (
+                  SELECT MAX(b.day)
+                  FROM bars b
+                  WHERE b.symbol=u.symbol
+              )=?
+          """, (target,)).fetchone()[0]
+
+          coverage = 100 * fresh / total
+
+          if coverage < 99:
+              raise RuntimeError(
+                  "Freshness below 99 percent"
+              )
+
+          if db.execute(
+              "PRAGMA integrity_check"
+          ).fetchall() != [("ok",)]:
+              raise RuntimeError(
+                  "Merged database integrity failed"
+              )
+
+          db.commit()
+          db.execute("PRAGMA journal_mode=DELETE")
+          db.close()
+
+          print("=" * 50)
+          print("V8.2 PRODUCTION MERGE REPORT")
+          print("=" * 50)
+          print("Session:", target)
+          print("Eligible stocks:", total)
+          print("Fresh stocks:", fresh)
+          print("Stale stocks:", total-fresh)
+          print("Coverage:", round(coverage, 4), "%")
+          print("Records before:", before)
+          print("New records:", inserted)
+          print("Records after:", after)
+          print("Database integrity: OK")
+
+          summary = [
+              "# V8.2 Production Merge",
+              "",
+              f"- Session: {target}",
+              f"- Eligible stocks: {total}",
+              f"- Fresh stocks: {fresh}",
+              f"- Stale stocks: {total-fresh}",
+              f"- Freshness: {coverage:.4f}%",
+              f"- Records before: {before}",
+              f"- New records: {inserted}",
+              f"- Records after: {after}",
+              "- Database integrity: OK"
+          ]
+
+          def write_summary(status):
+              with open(
+                  os.environ["GITHUB_STEP_SUMMARY"], "a"
+              ) as f:
+                  f.write("\n".join(
+                      summary + [f"- Status: {status}"]
+                  ) + "\n")
+
+          if os.environ["CONFIRM"] != "MERGE":
+              print("PREVIEW SUCCESS")
+              print("Production database NOT modified")
+              write_summary("PREVIEW SUCCESS")
+              raise SystemExit(0)
+
+          run_id = (
+              os.environ["GITHUB_RUN_ID"] + "-" +
+              os.environ["GITHUB_RUN_ATTEMPT"]
+          )
+
+          backup_key = (
+              "backups/v82/before-merge-" +
+              run_id + ".db"
+          )
+
+          def file_md5(path):
+              import base64
+              digest = hashlib.md5()
+
+              with open(path, "rb") as f:
+                  while True:
+                      chunk = f.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      digest.update(chunk)
+
+              return base64.b64encode(
+                  digest.digest()
+              ).decode()
+
+          def file_sha256(path):
+              digest = hashlib.sha256()
+
+              with open(path, "rb") as f:
+                  while True:
+                      chunk = f.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      digest.update(chunk)
+
+              return digest.hexdigest()
+
+          def verify_remote(key, expected_path, etag):
+              response = client.get_object(
+                  ns, bucket, key, if_match=etag
+              )
+
+              digest = hashlib.sha256()
+              size = 0
+
+              for chunk in response.data.raw.stream(
+                  1024 * 1024,
+                  decode_content=False
+              ):
+                  digest.update(chunk)
+                  size += len(chunk)
+
+              if (
+                  size != os.path.getsize(expected_path)
+                  or digest.hexdigest() !=
+                     file_sha256(expected_path)
+              ):
+                  raise RuntimeError(
+                      "Remote verification failed: " + key
+                  )
+
+          print("Creating recovery backup...")
+
+          with open("original.db", "rb") as f:
+              backup_result = client.put_object(
+                  ns, bucket, backup_key, f,
+                  content_length=os.path.getsize(
+                      "original.db"
+                  ),
+                  content_md5=file_md5("original.db"),
+                  content_type="application/octet-stream",
+                  if_none_match="*"
+              )
+
+          verify_remote(
+              backup_key,
+              "original.db",
+              backup_result.headers["etag"]
+          )
+
+          print("Recovery backup verified:", backup_key)
+
+          if client.head_object(
+              ns, bucket, production
+          ).headers["etag"] != original:
+              raise RuntimeError(
+                  "Production changed during merge"
+              )
+
+          print("Uploading validated production database...")
+
+          with open("merged.db", "rb") as f:
+              result = client.put_object(
+                  ns, bucket, production, f,
+                  content_length=os.path.getsize(
+                      "merged.db"
+                  ),
+                  content_md5=file_md5("merged.db"),
+                  content_type="application/octet-stream",
+                  if_match=original
+              )
+
+          verify_remote(
+              production,
+              "merged.db",
+              result.headers["etag"]
+          )
+
+          print("Production database verified")
+          print("Recovery backup:", backup_key)
+          print("PRODUCTION MERGE SUCCESS")
+
+          summary.append(
+              f"- Recovery backup: {backup_key}"
+          )
+
+          write_summary("PRODUCTION MERGE SUCCESS")
+
+          PY
