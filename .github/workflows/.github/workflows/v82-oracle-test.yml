@@ -1,6 +1,5 @@
 
 name: V8.2 Oracle Connection Test
-
 on:
   workflow_dispatch:
 
