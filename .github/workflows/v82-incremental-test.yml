@@ -1,0 +1,163 @@
+
+name: V8.2 Incremental Storage Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_BUCKET_NAME: ${{ secrets.OCI_BUCKET_NAME }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install oci yfinance pandas pandas-market-calendars
+
+      - name: Test incremental price storage
+        run: |
+          python - <<'PY'
+          import os, json, hashlib, math
+          import oci, yfinance as yf, pandas as pd
+          import pandas_market_calendars as mcal
+
+          config = dict(
+              region=os.environ['OCI_REGION'].strip(),
+              tenancy=os.environ['OCI_TENANCY_OCID'].strip(),
+              user=os.environ['OCI_USER_OCID'].strip(),
+              fingerprint=os.environ['OCI_FINGERPRINT'].strip(),
+              key_content=os.environ['OCI_PRIVATE_KEY'].strip().replace('\\n','\n')
+          )
+
+          oci.config.validate_config(config)
+          client = oci.object_storage.ObjectStorageClient(config)
+
+          ns = os.environ['OCI_NAMESPACE'].strip()
+          bucket = os.environ['OCI_BUCKET_NAME'].strip()
+
+          original = client.head_object(
+              ns, bucket, 'snapshots/darvas.db'
+          ).headers.get('etag')
+
+          now = pd.Timestamp.now(tz='UTC')
+
+          schedule = mcal.get_calendar('NYSE').schedule(
+              start_date=(now-pd.Timedelta(days=14)).date(),
+              end_date=now.date()
+          )
+
+          target = schedule[
+              schedule.market_close <= now
+          ].index[-1]
+
+          day = target.strftime('%Y-%m-%d')
+          rows = []
+
+          symbols = [
+              'AAPL','MSFT','NVDA','INTC','ORCL',
+              'AMZN','META','NKE','ACN','SEZL'
+          ]
+
+          for symbol in symbols:
+              frame = yf.Ticker(symbol).history(
+                  start=day,
+                  end=(target+pd.Timedelta(days=1)).strftime('%Y-%m-%d'),
+                  auto_adjust=False,
+                  timeout=30
+              )
+
+              frame = frame[
+                  frame.index.strftime('%Y-%m-%d') == day
+              ]
+
+              if len(frame) != 1:
+                  raise RuntimeError(
+                      'Missing or duplicate session: '+symbol
+                  )
+
+              o,h,l,c,v = [
+                  float(frame.iloc[0][k])
+                  for k in ['Open','High','Low','Close','Volume']
+              ]
+
+              if (
+                  not all(math.isfinite(x) for x in [o,h,l,c,v])
+                  or min(o,h,l,c)<=0
+                  or v<0
+                  or h<max(o,l,c)
+                  or l>min(o,h,c)
+              ):
+                  raise RuntimeError(
+                      'Invalid price record: '+symbol
+                  )
+
+              rows.append(dict(
+                  symbol=symbol,
+                  day=day,
+                  open=o,
+                  high=h,
+                  low=l,
+                  close=c,
+                  volume=int(v)
+              ))
+
+          payload = json.dumps(
+              dict(
+                  schema_version=1,
+                  source='Yahoo Finance',
+                  session=day,
+                  records=rows
+              ),
+              sort_keys=True
+          ).encode()
+
+          key = (
+              'tests/v82/incremental/'
+              + os.environ['GITHUB_RUN_ID']
+              + '-'
+              + os.environ['GITHUB_RUN_ATTEMPT']
+              + '.json'
+          )
+
+          client.put_object(
+              ns, bucket, key, payload,
+              content_type='application/json',
+              if_none_match='*'
+          )
+
+          received = client.get_object(
+              ns, bucket, key
+          ).data.content
+
+          if received != payload:
+              raise RuntimeError('Round-trip mismatch')
+
+          if client.head_object(
+              ns, bucket, 'snapshots/darvas.db'
+          ).headers.get('etag') != original:
+              raise RuntimeError(
+                  'Production object changed during test'
+              )
+
+          print('Session:', day)
+          print('Verified records:', len(rows))
+          print('Uploaded bytes:', len(payload))
+          print('SHA256:', hashlib.sha256(payload).hexdigest())
+          print('Test object:', key)
+          print('Production backup unchanged (ETag check)')
+          print('INCREMENTAL STORAGE TEST SUCCESS')
+          PY
