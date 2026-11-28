@@ -1,0 +1,514 @@
+
+name: V8.2 Full Market Import
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v82-full-market-import
+  cancel-in-progress: false
+
+jobs:
+  full-market:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+
+    env:
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_BUCKET_NAME: ${{ secrets.OCI_BUCKET_NAME }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      BATCH_SIZE: "40"
+      TARGET_COVERAGE: "99"
+
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install oci==2.193.0 yfinance==1.8.0 pandas==3.1.1 pandas-market-calendars==5.7.0
+
+      - name: Full market incremental import
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import gzip
+          import math
+          import time
+          import hashlib
+          import sqlite3
+          import oci
+          import pandas as pd
+          import yfinance as yf
+          import pandas_market_calendars as mcal
+
+          config = {
+              "region": os.environ["OCI_REGION"].strip(),
+              "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+              "user": os.environ["OCI_USER_OCID"].strip(),
+              "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+              "key_content": os.environ["OCI_PRIVATE_KEY"].strip().replace("\\n", "\n")
+          }
+
+          oci.config.validate_config(config)
+
+          client = oci.object_storage.ObjectStorageClient(
+              config, timeout=(30, 180)
+          )
+
+          ns = os.environ["OCI_NAMESPACE"].strip()
+          bucket = os.environ["OCI_BUCKET_NAME"].strip()
+          production = "snapshots/darvas.db"
+
+          run_id = (
+              os.environ["GITHUB_RUN_ID"] + "-" +
+              os.environ["GITHUB_RUN_ATTEMPT"]
+          )
+
+          prefix = "staging/v82/" + run_id + "/"
+
+          original = client.head_object(
+              ns, bucket, production
+          ).headers["etag"]
+
+          def upload_verified(key, payload, content_type):
+              client.put_object(
+                  ns, bucket, key, payload,
+                  content_type=content_type,
+                  if_none_match="*"
+              )
+              received = client.get_object(
+                  ns, bucket, key
+              ).data.content
+
+              if hashlib.sha256(received).digest() != hashlib.sha256(payload).digest():
+                  raise RuntimeError("Storage verification failed")
+
+              print("Verified upload:", key, len(payload), "bytes")
+
+          print("Downloading historical database...")
+
+          response = client.get_object(
+              ns, bucket, production,
+              if_match=original
+          )
+
+          with open("market.db", "wb") as f:
+              for chunk in response.data.raw.stream(
+                  1024 * 1024,
+                  decode_content=False
+              ):
+                  f.write(chunk)
+
+          print("Database bytes:", os.path.getsize("market.db"))
+
+          db = sqlite3.connect("market.db")
+
+          if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+              raise RuntimeError("Database integrity failed")
+
+          before = db.execute(
+              "SELECT COUNT(*) FROM bars"
+          ).fetchone()[0]
+
+          universe = db.execute("""
+              SELECT u.symbol, MAX(b.day)
+              FROM market_universe u
+              LEFT JOIN bars b ON b.symbol = u.symbol
+              WHERE u.active = 1 AND u.eligible = 1
+              GROUP BY u.symbol
+              ORDER BY u.symbol
+          """).fetchall()
+
+          if not universe:
+              raise RuntimeError("Eligible universe is empty")
+
+          total = len(universe)
+
+          now = pd.Timestamp.now(tz="UTC")
+          calendar = mcal.get_calendar("NYSE")
+
+          schedule = calendar.schedule(
+              start_date=(now-pd.Timedelta(days=30)).date(),
+              end_date=now.date()
+          )
+
+          completed = schedule[
+              schedule.market_close <= now
+          ]
+
+          target = completed.index[-1].strftime("%Y-%m-%d")
+
+          end = (
+              pd.Timestamp(target) + pd.Timedelta(days=1)
+          ).strftime("%Y-%m-%d")
+
+          print("Target session:", target)
+          print("Eligible symbols:", total)
+          print("Historical records:", before)
+
+          pending = {
+              symbol: last_day
+              for symbol, last_day in universe
+              if last_day != target
+          }
+
+          fresh = {
+              symbol for symbol, last_day in universe
+              if last_day == target
+          }
+
+          print("Already fresh:", len(fresh))
+          print("Pending:", len(pending))
+
+          batch_size = int(os.environ["BATCH_SIZE"])
+          manifests = []
+          batch_number = 0
+          failures = {}
+          new_records = 0
+
+          def start_date(last_day):
+              if last_day:
+                  return (
+                      pd.Timestamp(last_day) -
+                      pd.Timedelta(days=7)
+                  ).strftime("%Y-%m-%d")
+
+              return (
+                  pd.Timestamp(target) -
+                  pd.DateOffset(years=10)
+              ).strftime("%Y-%m-%d")
+
+          def valid_rows(symbol, frame, last_day):
+              if frame is None or frame.empty:
+                  return []
+
+              rows = []
+
+              for date, r in frame.iterrows():
+                  day = pd.Timestamp(date).strftime("%Y-%m-%d")
+
+                  if day > target:
+                      continue
+
+                  if last_day and day <= last_day:
+                      continue
+
+                  try:
+                      o,h,l,c,v = [
+                          float(r[k]) for k in
+                          ["Open","High","Low","Close","Volume"]
+                      ]
+                  except (ValueError, TypeError, KeyError):
+                      continue
+
+                  if not all(
+                      math.isfinite(x) for x in [o,h,l,c,v]
+                  ):
+                      continue
+
+                  if min(o,h,l,c) <= 0 or v < 0:
+                      continue
+
+                  if h < max(o,l,c) or l > min(o,h,c):
+                      continue
+
+                  rows.append(
+                      (symbol,day,o,h,l,c,int(v))
+                  )
+
+              return rows
+
+          def save_batch(rows):
+              global batch_number, new_records
+
+              if not rows:
+                  return
+
+              batch_number += 1
+
+              document = {
+                  "schema_version": 1,
+                  "source": "Yahoo Finance",
+                  "target_session": target,
+                  "base_etag": original,
+                  "columns": [
+                      "symbol","day","open","high",
+                      "low","close","volume"
+                  ],
+                  "records": rows
+              }
+
+              payload = gzip.compress(
+                  json.dumps(
+                      document,
+                      separators=(",",":"),
+                      allow_nan=False
+                  ).encode(),
+                  mtime=0
+              )
+
+              key = (
+                  prefix +
+                  f"batch-{batch_number:05d}.json.gz"
+              )
+
+              upload_verified(
+                  key, payload, "application/gzip"
+              )
+
+              count_before = db.total_changes
+
+              db.executemany("""
+                  INSERT OR IGNORE INTO bars
+                  (symbol,day,open,high,low,close,volume)
+                  VALUES (?,?,?,?,?,?,?)
+              """, rows)
+
+              db.commit()
+
+              inserted = db.total_changes-count_before
+              new_records += inserted
+
+              manifests.append({
+                  "object": key,
+                  "records": len(rows),
+                  "bytes": len(payload),
+                  "sha256": hashlib.sha256(payload).hexdigest()
+              })
+
+          def process_batch(symbols):
+              start = min(
+                  start_date(pending[s]) for s in symbols
+              )
+
+              try:
+                  data = yf.download(
+                      tickers=symbols,
+                      start=start,
+                      end=end,
+                      interval="1d",
+                      auto_adjust=False,
+                      group_by="ticker",
+                      threads=4,
+                      progress=False,
+                      timeout=30
+                  )
+              except Exception as exc:
+                  for symbol in symbols:
+                      failures[symbol] = type(exc).__name__
+                  return
+
+              rows = []
+
+              for symbol in symbols:
+                  try:
+                      if isinstance(data.columns, pd.MultiIndex):
+                          frame = data[symbol]
+                      else:
+                          frame = data
+
+                      records = valid_rows(
+                          symbol, frame, pending[symbol]
+                      )
+
+                      rows.extend(records)
+
+                  except Exception as exc:
+                      failures[symbol] = type(exc).__name__
+
+              save_batch(rows)
+
+              for symbol in symbols:
+                  latest = db.execute(
+                      "SELECT MAX(day) FROM bars WHERE symbol=?",
+                      (symbol,)
+                  ).fetchone()[0]
+
+                  pending[symbol] = latest
+
+                  if latest == target:
+                      fresh.add(symbol)
+                      failures.pop(symbol, None)
+                  else:
+                      failures[symbol] = "Latest session missing"
+
+          # Group symbols by existing history date.
+          # This avoids requesting ten years of data
+          # for every stock in a mixed batch.
+
+          ordered = sorted(
+              pending,
+              key=lambda s: pending[s] or ""
+          )
+
+          groups = {}
+
+          for symbol in ordered:
+              key = pending[symbol] or "NO_HISTORY"
+              groups.setdefault(key, []).append(symbol)
+
+          for group in groups.values():
+              for i in range(0,len(group),batch_size):
+                  batch = group[i:i+batch_size]
+
+                  process_batch(batch)
+
+                  print(
+                      "Progress:",
+                      len(fresh), "/", total,
+                      "fresh;",
+                      "new records:", new_records,
+                      flush=True
+                  )
+
+                  time.sleep(1)
+
+          # Retry stocks that remain stale.
+
+          for attempt in range(1,3):
+              remaining = [
+                  s for s in pending if s not in fresh
+              ]
+
+              if not remaining:
+                  break
+
+              print(
+                  "Retry round:", attempt,
+                  "Remaining:", len(remaining)
+              )
+
+              time.sleep(15*attempt)
+
+              for i in range(0,len(remaining),10):
+                  process_batch(remaining[i:i+10])
+                  time.sleep(2)
+
+          after = db.execute(
+              "SELECT COUNT(*) FROM bars"
+          ).fetchone()[0]
+
+          if after != before + new_records:
+              raise RuntimeError("Record count mismatch")
+
+          if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+              raise RuntimeError("Final integrity check failed")
+
+          coverage = 100*len(fresh)/total
+
+          remaining = [
+              {
+                  "symbol": s,
+                  "latest": pending.get(s),
+                  "reason": failures.get(s,"Not fresh")
+              }
+              for s,_ in universe if s not in fresh
+          ]
+
+          unchanged = (
+              client.head_object(
+                  ns,bucket,production
+              ).headers["etag"] == original
+          )
+
+          if not unchanged:
+              raise RuntimeError(
+                  "Production snapshot changed during import"
+              )
+
+          passed = coverage >= float(
+              os.environ["TARGET_COVERAGE"]
+          )
+
+          report = {
+              "run_id": run_id,
+              "target_session": target,
+              "eligible_symbols": total,
+              "fresh_symbols": len(fresh),
+              "stale_symbols": len(remaining),
+              "freshness_percent": round(coverage,4),
+              "records_before": before,
+              "records_after": after,
+              "new_records": new_records,
+              "database_integrity": "OK",
+              "production_unchanged": unchanged,
+              "base_etag": original,
+              "coverage_target_met": passed,
+              "incremental_objects": manifests,
+              "remaining_symbols": remaining,
+              "status": "STAGED" if passed else "INCOMPLETE"
+          }
+
+          report_payload = json.dumps(
+              report,indent=2
+          ).encode()
+
+          upload_verified(
+              prefix+"manifest.json",
+              report_payload,
+              "application/json"
+          )
+
+          with open("import-report.json","wb") as f:
+              f.write(report_payload)
+
+          print("="*50)
+          print("V8.2 FULL MARKET IMPORT REPORT")
+          print("="*50)
+          print("Target session:", target)
+          print("Eligible symbols:", total)
+          print("Fresh symbols:", len(fresh))
+          print("Stale symbols:", len(remaining))
+          print("Coverage:", round(coverage,2), "%")
+          print("Records before:", before)
+          print("Records after:", after)
+          print("New records:", new_records)
+          print("Incremental files:", len(manifests))
+          print("Database integrity: OK")
+          print("Production backup unchanged: YES")
+          print("Manifest:", prefix+"manifest.json")
+          print("Status:", report["status"])
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],"a"
+          ) as summary:
+              summary.write(
+                  "# V8.2 Full Market Import\n\n"
+                  f"- Session: {target}\n"
+                  f"- Eligible stocks: {total}\n"
+                  f"- Fresh stocks: {len(fresh)}\n"
+                  f"- Stale stocks: {len(remaining)}\n"
+                  f"- Freshness: {coverage:.2f}%\n"
+                  f"- New records: {new_records}\n"
+                  f"- Status: {report['status']}\n"
+                  "- Production backup unchanged\n"
+              )
+
+          db.close()
+
+          if not passed:
+              raise SystemExit(
+                  "Coverage below 99%. Staged data retained."
+              )
+
+          print("FULL MARKET STAGING SUCCESS")
+          PY
+
+      - name: Upload import report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v82-import-report
+          path: import-report.json
+          if-no-files-found: ignore
+          retention-days: 14
