@@ -1,0 +1,453 @@
+
+name: V8.2 Automatic Daily Sync
+
+on:
+  schedule:
+    - cron: '10 21 * * 1-5'
+    - cron: '10 22 * * 1-5'
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode"
+        required: true
+        default: "PREVIEW"
+        type: choice
+        options:
+          - PREVIEW
+          - PRODUCTION
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: v82-daily-orchestrator
+  cancel-in-progress: false
+
+jobs:
+  daily-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      EVENT_NAME: ${{ github.event_name }}
+      CRON_EXPRESSION: ${{ github.event.schedule }}
+      RUN_MODE: ${{ inputs.mode }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_BUCKET_NAME: ${{ secrets.OCI_BUCKET_NAME }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install oci==2.193.0 pandas==3.1.1 pandas-market-calendars==5.7.0
+
+      - name: Check trading calendar
+        id: calendar
+        run: |
+          python - <<'PY'
+          import os
+          import datetime
+          from zoneinfo import ZoneInfo
+          import pandas_market_calendars as mcal
+
+          now = datetime.datetime.now(
+              ZoneInfo("America/Chicago")
+          )
+
+          scheduled = (
+              os.environ["EVENT_NAME"] == "schedule"
+          )
+
+          should_run = True
+
+          if scheduled:
+              is_dst = bool(now.dst())
+
+              expected_cron = (
+                  "10 21 * * 1-5"
+                  if is_dst
+                  else "10 22 * * 1-5"
+              )
+
+              if (
+                  os.environ["CRON_EXPRESSION"]
+                  != expected_cron
+              ):
+                  should_run = False
+                  print("Skipping duplicate DST schedule")
+
+              calendar = mcal.get_calendar("NYSE")
+
+              schedule = calendar.schedule(
+                  start_date=now.date(),
+                  end_date=now.date()
+              )
+
+              if schedule.empty:
+                  should_run = False
+                  print("Market holiday or weekend")
+
+              elif (
+                  schedule.iloc[-1]["market_close"]
+                  > now
+              ):
+                  should_run = False
+                  print("Market session not completed")
+
+          print("Central time:", now.isoformat())
+          print("Proceed:", should_run)
+
+          with open(
+              os.environ["GITHUB_OUTPUT"], "a"
+          ) as f:
+              f.write(
+                  "proceed="
+                  + str(should_run).lower()
+                  + "\n"
+              )
+          PY
+
+      - name: Check Oracle storage and database freshness
+        id: preflight
+        if: steps.calendar.outputs.proceed == 'true'
+        run: |
+          python - <<'PY'
+          import os
+          import sqlite3
+          import oci
+          import pandas as pd
+          import pandas_market_calendars as mcal
+
+          config = {
+              "region": os.environ["OCI_REGION"].strip(),
+              "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+              "user": os.environ["OCI_USER_OCID"].strip(),
+              "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+              "key_content": os.environ["OCI_PRIVATE_KEY"].strip().replace("\\n", "\n")
+          }
+
+          oci.config.validate_config(config)
+
+          client = oci.object_storage.ObjectStorageClient(
+              config, timeout=(30, 300)
+          )
+
+          ns = os.environ["OCI_NAMESPACE"].strip()
+          bucket = os.environ["OCI_BUCKET_NAME"].strip()
+
+          objects = oci.pagination.list_call_get_all_results(
+              client.list_objects,
+              ns,
+              bucket,
+              fields="name,size,timeCreated"
+          ).data.objects
+
+          used = sum(
+              obj.size or 0 for obj in objects
+          )
+
+          head = client.head_object(
+              ns, bucket, "snapshots/darvas.db"
+          )
+
+          db_size = int(
+              head.headers["content-length"]
+          )
+
+          # Allow room for another recovery backup,
+          # database growth and incremental files.
+          projected = used + 2 * db_size
+
+          limit = 8 * 1024**3
+
+          print(
+              "Visible bucket usage GiB:",
+              round(used / 1024**3, 3)
+          )
+
+          print(
+              "Projected conservative usage GiB:",
+              round(projected / 1024**3, 3)
+          )
+
+          production_mode = (
+              os.environ["EVENT_NAME"] == "schedule"
+              or os.environ["RUN_MODE"] == "PRODUCTION"
+          )
+
+          response = client.get_object(
+              ns,
+              bucket,
+              "snapshots/darvas.db",
+              if_match=head.headers["etag"]
+          )
+
+          with open("preflight.db", "wb") as f:
+              for chunk in response.data.raw.stream(
+                  1024 * 1024,
+                  decode_content=False
+              ):
+                  f.write(chunk)
+
+          now = pd.Timestamp.now(tz="UTC")
+
+          schedule = mcal.get_calendar("NYSE").schedule(
+              start_date=(now-pd.Timedelta(days=30)).date(),
+              end_date=now.date()
+          )
+
+          target = schedule[
+              schedule.market_close <= now
+          ].index[-1].strftime("%Y-%m-%d")
+
+          with sqlite3.connect(
+              "file:preflight.db?mode=ro",
+              uri=True
+          ) as db:
+
+              if db.execute(
+                  "PRAGMA quick_check"
+              ).fetchall() != [("ok",)]:
+                  raise RuntimeError(
+                      "Production database integrity failed"
+                  )
+
+              total = db.execute("""
+                  SELECT COUNT(*)
+                  FROM market_universe
+                  WHERE active=1 AND eligible=1
+              """).fetchone()[0]
+
+              fresh = db.execute("""
+                  SELECT COUNT(*)
+                  FROM market_universe u
+                  WHERE active=1 AND eligible=1
+                  AND (
+                      SELECT MAX(b.day)
+                      FROM bars b
+                      WHERE b.symbol=u.symbol
+                  )=?
+              """, (target,)).fetchone()[0]
+
+          if not total:
+              raise RuntimeError("Empty eligible universe")
+
+          coverage = 100 * fresh / total
+
+          print("Target session:", target)
+          print("Eligible stocks:", total)
+          print("Fresh stocks:", fresh)
+          print("Current coverage:", round(coverage, 4))
+
+          proceed = coverage < 99
+
+          if not proceed:
+              print("Production already meets freshness target")
+
+          if proceed and production_mode and projected > limit:
+              raise RuntimeError(
+                  "Storage safety limit reached. "
+                  "Review backup retention before merging."
+              )
+
+          with open(
+              os.environ["GITHUB_OUTPUT"], "a"
+          ) as f:
+              f.write(
+                  "proceed="
+                  + str(proceed).lower()
+                  + "\n"
+              )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as f:
+              f.write(
+                  "# Production preflight\n\n"
+                  f"- Target session: {target}\n"
+                  f"- Eligible stocks: {total}\n"
+                  f"- Fresh stocks: {fresh}\n"
+                  f"- Current coverage: {coverage:.4f}%\n"
+                  f"- Visible bucket usage: {used/1024**3:.3f} GiB\n"
+              )
+
+          PY
+
+      - name: Execute full-market import and merge
+        if: |
+          steps.calendar.outputs.proceed == 'true' &&
+          steps.preflight.outputs.proceed == 'true'
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import time
+          import subprocess
+
+          repo = os.environ["REPOSITORY"]
+
+          def gh(*args):
+              result = subprocess.run(
+                  ["gh", *args],
+                  capture_output=True,
+                  text=True,
+                  check=True
+              )
+              return result.stdout
+
+          def list_runs(workflow):
+              return json.loads(
+                  gh(
+                      "run", "list",
+                      "--repo", repo,
+                      "--workflow", workflow,
+                      "--branch", "main",
+                      "--event", "workflow_dispatch",
+                      "--limit", "30",
+                      "--json",
+                      "databaseId,status,conclusion,createdAt"
+                  )
+              )
+
+          def execute(workflow, fields, max_minutes):
+              before = {
+                  r["databaseId"]
+                  for r in list_runs(workflow)
+              }
+
+              args = [
+                  "workflow", "run", workflow,
+                  "--repo", repo,
+                  "--ref", "main"
+              ]
+
+              for name, value in fields.items():
+                  args.extend([
+                      "-f", f"{name}={value}"
+                  ])
+
+              print("Starting:", workflow, flush=True)
+
+              gh(*args)
+
+              run_id = None
+
+              for _ in range(40):
+                  time.sleep(5)
+
+                  new_runs = [
+                      r for r in list_runs(workflow)
+                      if r["databaseId"] not in before
+                  ]
+
+                  if len(new_runs) > 1:
+                      raise RuntimeError(
+                          "Multiple new runs detected. "
+                          "Manual review required."
+                      )
+
+                  if len(new_runs) == 1:
+                      run_id = new_runs[0]["databaseId"]
+                      break
+
+              if run_id is None:
+                  raise RuntimeError(
+                      "Unable to identify dispatched workflow"
+                  )
+
+              print(
+                  "Workflow run ID:", run_id,
+                  flush=True
+              )
+
+              deadline = (
+                  time.monotonic() + max_minutes * 60
+              )
+
+              while time.monotonic() < deadline:
+                  state = json.loads(
+                      gh(
+                          "run", "view", str(run_id),
+                          "--repo", repo,
+                          "--json", "status,conclusion"
+                      )
+                  )
+
+                  print(
+                      workflow,
+                      state["status"],
+                      state.get("conclusion"),
+                      flush=True
+                  )
+
+                  if state["status"] == "completed":
+                      if state["conclusion"] != "success":
+                          raise RuntimeError(
+                              workflow + " did not succeed"
+                          )
+
+                      return run_id
+
+                  time.sleep(30)
+
+              raise RuntimeError(
+                  "Workflow monitoring timed out. "
+                  "Check child workflow before retrying."
+              )
+
+          import_id = execute(
+              "v82-full-market-import.yml",
+              {},
+              300
+          )
+
+          mode = (
+              "MERGE"
+              if (
+                  os.environ["EVENT_NAME"] == "schedule"
+                  or os.environ["RUN_MODE"] == "PRODUCTION"
+              )
+              else "PREVIEW"
+          )
+
+          merge_id = execute(
+              "v82-production-merge.yml",
+              {"confirm": mode},
+              35
+          )
+
+          print("Import run:", import_id)
+          print("Merge run:", merge_id)
+          print("Execution mode:", mode)
+          print("DAILY SYNC SUCCESS")
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as f:
+              f.write(
+                  "\n# Daily Sync Result\n\n"
+                  f"- Import run: {import_id}\n"
+                  f"- Merge run: {merge_id}\n"
+                  f"- Mode: {mode}\n"
+                  "- Result: SUCCESS\n"
+              )
+
+          PY
+
+      - name: Report completion
+        if: always()
+        run: |
+          echo "V8.2 daily scheduler finished."
+          echo "Review the workflow summary for results."
