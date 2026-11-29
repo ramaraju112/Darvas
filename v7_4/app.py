@@ -22,6 +22,21 @@ LOCK=threading.Lock()
 app=FastAPI(title='Darvas V7.4 — Browser MVP',version='0.1.0')
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 
+from fastapi import Request
+from fastapi.responses import Response
+import base64
+@app.middleware('http')
+async def require_auth(request: Request, call_next):
+    user = os.getenv('DARVAS_AUTH_USER')
+    password = os.getenv('DARVAS_AUTH_PASSWORD')
+    if not user or not password:
+        return Response('Authentication is not configured', status_code=503)
+    expected = 'Basic '+base64.b64encode((user+':'+password).encode()).decode()
+    if not secrets.compare_digest(request.headers.get('authorization','').encode(), expected.encode()):
+        return Response('Authentication required', status_code=401, headers={'WWW-Authenticate':'Basic realm="Darvas"'})
+    return await call_next(request)
+
+
 def conn():
     c=sqlite3.connect(DB,timeout=30); c.row_factory=sqlite3.Row; return c
 
@@ -306,6 +321,7 @@ def update_universe_from_directories():
 
 @app.post('/api/universe/refresh')
 def refresh_universe():
+    raise HTTPException(409, "Market updates are managed by GitHub V8.2; use the daily sync workflow.")
     if not LOCK.acquire(blocking=False): raise HTTPException(409,'Another database update is running')
     try:
         try: result=update_universe_from_directories()
@@ -316,6 +332,7 @@ def refresh_universe():
 
 @app.post('/api/download')
 def download(req:Download):
+    raise HTTPException(409, "Market updates are managed by GitHub V8.2; use the daily sync workflow.")
     if req.period not in ('1y','2y','5y','10y','max'): raise HTTPException(400,'Invalid period')
     symbols=list(dict.fromkeys(clean_symbol(s) for s in req.symbols))
     if len(symbols)>150: raise HTTPException(400,'Maximum 150 tickers per request; use multiple batches')
@@ -399,6 +416,7 @@ def sync_status():
 
 @app.post('/api/sync/batch')
 def sync_batch(limit:int=6, x_darvas_sync_token:str=Header(default='')):
+    raise HTTPException(409, "Market updates are managed by GitHub V8.2; use the daily sync workflow.")
     expected=os.getenv('DARVAS_SYNC_TOKEN','')
     if not expected or not secrets.compare_digest(x_darvas_sync_token,expected):
         raise HTTPException(403,'Invalid sync token')
@@ -485,7 +503,9 @@ def scan():
     for item in cached:
         try:
             if item['symbol'] not in ('SPY','QQQ'):
-                results.append(json.loads(item['payload']))
+                result=json.loads(item['payload'])
+                if result.get('date'): result['data_age_days']=(datetime.now(timezone.utc).date()-pd.Timestamp(result['date']).date()).days
+                results.append(result)
         except (ValueError, TypeError): continue
     # Existing symbols from before this upgrade are lazily cached, bounded per request.
     uncached=rows("""SELECT DISTINCT b.symbol FROM bars b LEFT JOIN screen_cache s ON s.symbol=b.symbol
@@ -677,54 +697,51 @@ def oracle_client():
 ORACLE_DB_OBJECT = 'snapshots/darvas.db'
 STORAGE_STATE = {'restore': 'not_attempted', 'backup': 'not_attempted'}
 
+PERSONAL_OBJECT = 'personal/v82/state.json'
+PERSONAL_TABLES = ('positions', 'notes', 'alerts')
+PERSONAL_ETAG = None
+
 def oracle_backup_database():
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix='darvas-snapshot-') as folder:
-        snapshot = Path(folder) / 'darvas.db'
-        with closing(conn()) as source, closing(sqlite3.connect(snapshot)) as target:
-            source.backup(target)
-        with snapshot.open('rb') as stream:
-            oracle_client().put_object(
-                os.environ['OCI_NAMESPACE'].strip(),
-                os.environ['OCI_BUCKET_NAME'].strip(),
-                ORACLE_DB_OBJECT,
-                stream,
-                content_type='application/octet-stream',
-            )
-    STORAGE_STATE['backup'] = 'ok'
+    raise RuntimeError('Full snapshot uploads are disabled on Render')
 
 def backup_after_change():
-    """Persist committed changes and clearly report failures without leaking OCI secrets."""
+    global PERSONAL_ETAG
     try:
-        oracle_backup_database()
+        payload = json.dumps({t: rows('SELECT * FROM '+t) for t in PERSONAL_TABLES}, allow_nan=False).encode()
+        if len(payload) > 20_000_000:
+            raise RuntimeError('Personal state exceeds size limit')
+        condition = {'if_match': PERSONAL_ETAG} if PERSONAL_ETAG else {'if_none_match': '*'}
+        result = oracle_client().put_object(os.environ['OCI_NAMESPACE'].strip(), os.environ['OCI_BUCKET_NAME'].strip(), PERSONAL_OBJECT, payload, content_type='application/json', **condition)
+        PERSONAL_ETAG = result.headers['etag']
+        STORAGE_STATE['backup'] = 'personal_state_ok'
     except Exception:
-        import logging
-        logging.exception('Oracle backup failed after database change')
-        STORAGE_STATE['backup'] = 'failed'
-        raise HTTPException(
-            status_code=503,
-            detail={
-                'local_change_saved': True,
-                'oracle_backup': 'failed',
-                'message': 'Change was saved locally but Oracle backup failed. '
-                           'Check Render logs privately. Do not redeploy until resolved.',
-            },
-        ) from None
+        STORAGE_STATE['backup'] = 'personal_state_failed'
+        raise HTTPException(503, 'Personal change saved locally but cloud save failed. Do not restart until resolved.') from None
+
+def restore_personal_state():
+    global PERSONAL_ETAG
+    import oci
+    try:
+        result = oracle_client().get_object(os.environ['OCI_NAMESPACE'].strip(), os.environ['OCI_BUCKET_NAME'].strip(), PERSONAL_OBJECT)
+    except oci.exceptions.ServiceError as exc:
+        if exc.status == 404:
+            return  # First launch retains personal data from the production snapshot.
+        raise
+    payload = json.loads(result.data.content)
+    with closing(conn()) as c:
+        for table in PERSONAL_TABLES:
+            columns = [r[1] for r in c.execute('PRAGMA table_info('+table+')')]
+            records = payload[table]
+            if any(set(r) != set(columns) for r in records):
+                raise RuntimeError('Invalid personal state schema')
+            c.execute('DELETE FROM '+table)
+            c.executemany('INSERT INTO '+table+' ('+','.join(columns)+') VALUES ('+','.join('?' for _ in columns)+')', [tuple(r[k] for k in columns) for r in records])
+        c.commit()
+    PERSONAL_ETAG = result.headers['etag']
 
 def oracle_restore_database():
     import tempfile
     import oci
-    # Never overwrite an existing local DB, which could contain newer unsaved data.
-    if DB.exists() and DB.stat().st_size:
-        try:
-            with closing(sqlite3.connect(DB)) as local:
-                count = local.execute('SELECT COUNT(*) FROM bars').fetchone()[0]
-            if count:
-                STORAGE_STATE['restore'] = 'local_database_has_history'
-                return
-        except sqlite3.DatabaseError:
-            # An invalid local file must not be trusted over a valid snapshot.
-            pass
     try:
         result = oracle_client().get_object(
             os.environ['OCI_NAMESPACE'].strip(),
@@ -733,8 +750,7 @@ def oracle_restore_database():
         )
     except oci.exceptions.ServiceError as exc:
         if exc.status == 404:
-            STORAGE_STATE['restore'] = 'no_snapshot_yet'
-            return
+            raise RuntimeError('Production snapshot missing') from None
         STORAGE_STATE['restore'] = 'failed'
         raise
     with tempfile.NamedTemporaryFile(dir=DATA, suffix='.db', delete=False) as temp:
@@ -764,7 +780,11 @@ except Exception:
     logging.exception('Oracle restore failed; refusing to start to protect saved history')
     raise
 init()
-
+restore_personal_state()
+# Imported market bars may be newer than the old V7.4 signal cache.
+with closing(conn()) as c:
+    c.execute("DELETE FROM screen_cache WHERE COALESCE(json_extract(payload,'$.date'),'') != COALESCE((SELECT MAX(day) FROM bars WHERE bars.symbol=screen_cache.symbol),'')")
+    c.commit()
 
 @app.post('/api/oci/test')
 def test_oracle_storage():
@@ -783,7 +803,7 @@ def test_oracle_storage():
         return {
             'connected': True, 'upload': 'ok', 'read': 'ok',
             'delete': 'ok', 'bucket': bucket,
-            'note': 'Connectivity test only; backups follow downloads, portfolio imports, notes and saved alert records.',
+            'note': 'Connectivity test only. Market snapshot writes are owned by GitHub.',
         }
     except Exception as exc:
         # Never expose SDK request headers, OCIDs, or private-key material to the browser.
@@ -803,5 +823,5 @@ def storage_status():
         'database_size_bytes': DB.stat().st_size if DB.exists() else 0,
         'stored_symbols': len(rows('SELECT DISTINCT symbol FROM bars')),
         'snapshot_object': ORACLE_DB_OBJECT,
-        'note': 'Backup status reflects this running process; it does not independently verify remote snapshot contents.'
+        'note': 'Market snapshot restored at startup. Restart service to load newer production data. Personal state saved separately; no full uploads from Render.'
     }
