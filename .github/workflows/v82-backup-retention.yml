@@ -1,0 +1,414 @@
+
+name: V8.2 Backup Retention
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Backup retention execution mode"
+        required: true
+        default: "PREVIEW"
+        type: choice
+        options:
+          - PREVIEW
+          - CLEANUP
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v82-full-market-import
+  cancel-in-progress: false
+
+jobs:
+  retention:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_BUCKET_NAME: ${{ secrets.OCI_BUCKET_NAME }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+
+      RUN_MODE: ${{ inputs.mode }}
+      KEEP_BACKUPS: "3"
+      TEST_RETENTION_DAYS: "7"
+
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Oracle SDK
+        run: pip install oci==2.193.0
+
+      - name: Review backup retention
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import json
+          import datetime
+          import oci
+
+          config = {
+              "region": os.environ["OCI_REGION"].strip(),
+              "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+              "user": os.environ["OCI_USER_OCID"].strip(),
+              "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+              "key_content": os.environ["OCI_PRIVATE_KEY"].strip().replace("\\n", "\n")
+          }
+
+          oci.config.validate_config(config)
+
+          client = oci.object_storage.ObjectStorageClient(
+              config,
+              timeout=(30, 180)
+          )
+
+          ns = os.environ["OCI_NAMESPACE"].strip()
+          bucket = os.environ["OCI_BUCKET_NAME"].strip()
+
+          mode = os.environ["RUN_MODE"]
+          keep = max(3, int(os.environ["KEEP_BACKUPS"]))
+
+          now = datetime.datetime.now(
+              datetime.timezone.utc
+          )
+
+          production = "snapshots/darvas.db"
+
+          production_head = client.head_object(
+              ns, bucket, production
+          )
+
+          production_etag = production_head.headers["etag"]
+
+          production_size = int(
+              production_head.headers["content-length"]
+          )
+
+          if production_size <= 0:
+              raise RuntimeError(
+                  "Production database is empty"
+              )
+
+          print("Production database: FOUND")
+          print("Production bytes:", production_size)
+          print("Execution mode:", mode)
+
+          objects = oci.pagination.list_call_get_all_results(
+              client.list_objects,
+              ns,
+              bucket,
+              fields="name,size,timeCreated,etag"
+          ).data.objects
+
+          used = sum(
+              obj.size or 0 for obj in objects
+          )
+
+          backups = []
+          tests = []
+          staged = []
+
+          for obj in objects:
+
+              if re.fullmatch(
+                  r"backups/v82/before-merge-\d+-\d+\.db",
+                  obj.name
+              ):
+                  backups.append(obj)
+
+              elif re.fullmatch(
+                  r"tests/v82/incremental/\d+-\d+\.json",
+                  obj.name
+              ):
+                  tests.append(obj)
+
+              elif obj.name.startswith("staging/v82/"):
+                  staged.append(obj)
+
+          if any(
+              obj.time_created is None
+              for obj in backups + tests
+          ):
+              raise RuntimeError(
+                  "Object creation date missing"
+              )
+
+          backups.sort(
+              key=lambda obj: (
+                  obj.time_created,
+                  obj.name
+              ),
+              reverse=True
+          )
+
+          retained = backups[:keep]
+          old_backups = backups[keep:]
+
+          candidates = []
+
+          for obj in old_backups:
+
+              candidates.append({
+                  "name": obj.name,
+                  "size": obj.size or 0,
+                  "etag": obj.etag,
+                  "reason": "Older full recovery backup"
+              })
+
+          cutoff = now - datetime.timedelta(
+              days=int(
+                  os.environ["TEST_RETENTION_DAYS"]
+              )
+          )
+
+          for obj in tests:
+
+              if obj.time_created < cutoff:
+
+                  candidates.append({
+                      "name": obj.name,
+                      "size": obj.size or 0,
+                      "etag": obj.etag,
+                      "reason": "Expired incremental test file"
+                  })
+
+          reclaimable = sum(
+              item["size"] for item in candidates
+          )
+
+          staged_size = sum(
+              obj.size or 0 for obj in staged
+          )
+
+          print("=" * 55)
+          print("V8.2 BACKUP RETENTION REPORT")
+          print("=" * 55)
+
+          print(
+              "Current visible bucket usage GiB:",
+              round(used / 1024**3, 4)
+          )
+
+          print("Full backups found:", len(backups))
+          print("Full backups retained:", len(retained))
+          print("Test files found:", len(tests))
+          print("Staged objects protected:", len(staged))
+
+          print(
+              "Staged storage MiB:",
+              round(staged_size / 1024**2, 4)
+          )
+
+          print("Cleanup candidates:", len(candidates))
+
+          print(
+              "Potential storage savings MiB:",
+              round(reclaimable / 1024**2, 4)
+          )
+
+          print("\nPROTECTED RECOVERY BACKUPS")
+
+          for obj in retained:
+              print(
+                  obj.name,
+                  round((obj.size or 0) / 1024**2, 2),
+                  "MiB"
+              )
+
+          print("\nCLEANUP CANDIDATES")
+
+          for item in candidates:
+              print(
+                  item["name"],
+                  item["reason"],
+                  round(item["size"] / 1024**2, 4),
+                  "MiB"
+              )
+
+          deleted = []
+          deleted_bytes = 0
+
+          if mode == "CLEANUP":
+
+              # Do not delete anything unless at least
+              # three recovery backups are available.
+
+              if len(retained) < keep:
+                  raise RuntimeError(
+                      "Cleanup blocked: fewer than three "
+                      "recovery backups available"
+                  )
+
+              # Verify that retained backup objects exist.
+
+              for obj in retained:
+
+                  head = client.head_object(
+                      ns, bucket, obj.name
+                  )
+
+                  if (
+                      int(head.headers["content-length"])
+                      != obj.size
+                      or obj.size <= 0
+                      or head.headers["etag"] != obj.etag
+                  ):
+                      raise RuntimeError(
+                          "Retained backup verification failed"
+                      )
+
+              # Stop if production changed.
+
+              current = client.head_object(
+                  ns, bucket, production
+              )
+
+              if current.headers["etag"] != production_etag:
+                  raise RuntimeError(
+                      "Production changed during review"
+                  )
+
+              for item in candidates:
+
+                  key = item["name"]
+
+                  allowed = (
+                      re.fullmatch(
+                          r"backups/v82/before-merge-\d+-\d+\.db",
+                          key
+                      )
+                      or re.fullmatch(
+                          r"tests/v82/incremental/\d+-\d+\.json",
+                          key
+                      )
+                  )
+
+                  if not allowed or not item["etag"]:
+                      raise RuntimeError(
+                          "Unsafe deletion candidate"
+                      )
+
+                  if key in {
+                      obj.name for obj in retained
+                  }:
+                      raise RuntimeError(
+                          "Protected backup selected"
+                      )
+
+                  if client.head_object(
+                      ns, bucket, production
+                  ).headers["etag"] != production_etag:
+                      raise RuntimeError(
+                          "Production changed during cleanup"
+                      )
+
+                  client.delete_object(
+                      ns,
+                      bucket,
+                      key,
+                      if_match=item["etag"]
+                  )
+
+                  deleted.append(key)
+                  deleted_bytes += item["size"]
+
+                  print("Deleted:", key)
+
+              status = "CLEANUP SUCCESS"
+
+          elif mode == "PREVIEW":
+
+              print("PREVIEW MODE: No files deleted")
+              status = "PREVIEW SUCCESS"
+
+          else:
+              raise RuntimeError(
+                  "Unsupported execution mode"
+              )
+
+          if client.head_object(
+              ns, bucket, production
+          ).headers["etag"] != production_etag:
+              raise RuntimeError(
+                  "Production database changed"
+              )
+
+          final_objects = oci.pagination.list_call_get_all_results(
+              client.list_objects,
+              ns,
+              bucket,
+              fields="name,size"
+          ).data.objects
+
+          final_used = sum(
+              obj.size or 0 for obj in final_objects
+          )
+
+          report = {
+              "mode": mode,
+              "status": status,
+              "production_unchanged": True,
+              "production_bytes": production_size,
+              "visible_storage_before_bytes": used,
+              "visible_storage_after_bytes": final_used,
+              "backup_count": len(backups),
+              "retained_backups": [
+                  obj.name for obj in retained
+              ],
+              "staged_objects_protected": len(staged),
+              "cleanup_candidates": candidates,
+              "deleted_objects": deleted,
+              "deleted_bytes": deleted_bytes
+          }
+
+          with open(
+              "retention-report.json", "w"
+          ) as f:
+              json.dump(report, f, indent=2)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as f:
+
+              f.write(
+                  "# V8.2 Backup Retention\n\n"
+                  f"- Mode: {mode}\n"
+                  f"- Status: {status}\n"
+                  f"- Full backups: {len(backups)}\n"
+                  f"- Backups retained: {len(retained)}\n"
+                  f"- Cleanup candidates: {len(candidates)}\n"
+                  f"- Files deleted: {len(deleted)}\n"
+                  f"- Storage before: {used/1024**3:.3f} GiB\n"
+                  f"- Storage after: {final_used/1024**3:.3f} GiB\n"
+                  "- Production database unchanged\n"
+                  "- All staged incremental files protected\n"
+              )
+
+          print("Production database unchanged: YES")
+          print("Files deleted:", len(deleted))
+
+          print(
+              "Final visible storage GiB:",
+              round(final_used / 1024**3, 4)
+          )
+
+          print(status)
+
+          PY
+
+      - name: Upload retention report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v82-retention-report
+          path: retention-report.json
+          if-no-files-found: ignore
+          retention-days: 14
