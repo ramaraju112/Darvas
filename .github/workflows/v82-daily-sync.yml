@@ -58,70 +58,32 @@ jobs:
         run: |
           python - <<'PY'
           import os
-          import datetime
-          from zoneinfo import ZoneInfo
+          import pandas as pd
           import pandas_market_calendars as mcal
 
-          now = datetime.datetime.now(
-              ZoneInfo("America/Chicago")
+          now = pd.Timestamp.now(tz="UTC")
+          schedule = mcal.get_calendar("NYSE").schedule(
+              start_date=(now - pd.Timedelta(days=30)).date(),
+              end_date=now.date()
           )
-
-          scheduled = (
-              os.environ["EVENT_NAME"] == "schedule"
-          )
-
-          should_run = True
-
-          if scheduled:
-              is_dst = bool(now.dst())
-
-              expected_cron = (
-                  "10 21 * * 1-5"
-                  if is_dst
-                  else "10 22 * * 1-5"
-              )
-
-              if (
-                  os.environ["CRON_EXPRESSION"]
-                  != expected_cron
-              ):
-                  should_run = False
-                  print("Skipping duplicate DST schedule")
-
-              calendar = mcal.get_calendar("NYSE")
-
-              schedule = calendar.schedule(
-                  start_date=now.date(),
-                  end_date=now.date()
-              )
-
-              if schedule.empty:
-                  should_run = False
-                  print("Market holiday or weekend")
-
-              elif (
-                  schedule.iloc[-1]["market_close"]
-                  > now
-              ):
-                  should_run = False
-                  print("Market session not completed")
-
-          print("Central time:", now.isoformat())
-          print("Proceed:", should_run)
-
-          with open(
-              os.environ["GITHUB_OUTPUT"], "a"
-          ) as f:
-              f.write(
-                  "proceed="
-                  + str(should_run).lower()
-                  + "\n"
-              )
+          completed = schedule[schedule.market_close <= now]
+          if completed.empty:
+              raise RuntimeError("No completed trading session found")
+          target = completed.index[-1].strftime("%Y-%m-%d")
+          print("Central time:", now.tz_convert("America/Chicago"))
+          print("Latest completed session:", target)
+          print("Weekend and holiday catch-up enabled")
+          print("Proceed: True")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("proceed=true\n")
+              f.write(f"target_session={target}\n")
           PY
 
       - name: Check Oracle storage and database freshness
         id: preflight
         if: steps.calendar.outputs.proceed == 'true'
+        env:
+          TARGET_SESSION: ${{ steps.calendar.outputs.target_session }}
         run: |
           python - <<'PY'
           import os
@@ -201,16 +163,7 @@ jobs:
               ):
                   f.write(chunk)
 
-          now = pd.Timestamp.now(tz="UTC")
-
-          schedule = mcal.get_calendar("NYSE").schedule(
-              start_date=(now-pd.Timedelta(days=30)).date(),
-              end_date=now.date()
-          )
-
-          target = schedule[
-              schedule.market_close <= now
-          ].index[-1].strftime("%Y-%m-%d")
+          target = os.environ["TARGET_SESSION"]
 
           with sqlite3.connect(
               "file:preflight.db?mode=ro",
@@ -431,7 +384,7 @@ jobs:
           print("Import run:", import_id)
           print("Merge run:", merge_id)
           print("Execution mode:", mode)
-          print("DAILY SYNC SUCCESS")
+          print("CHILD WORKFLOWS SUCCEEDED; verify production freshness")
 
           with open(
               os.environ["GITHUB_STEP_SUMMARY"], "a"
@@ -441,7 +394,7 @@ jobs:
                   f"- Import run: {import_id}\n"
                   f"- Merge run: {merge_id}\n"
                   f"- Mode: {mode}\n"
-                  "- Result: SUCCESS\n"
+                  "- Result: Child workflows succeeded; production freshness not yet verified\n"
               )
 
           PY
