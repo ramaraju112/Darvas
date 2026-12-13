@@ -39,10 +39,9 @@ async def require_auth(request: Request, call_next):
     return await call_next(request)
 
 
-@app.get('/health', include_in_schema=False)
-@app.head('/health', include_in_schema=False)
+@app.api_route('/health', methods=['GET', 'HEAD'])
 def health():
-    return Response(status_code=200)
+    return {'status': 'ok'}
 
 
 def conn():
