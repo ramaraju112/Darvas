@@ -169,5 +169,11 @@ jobs:
                       assert callable(app.v75_recovery)
                       print('PASS: Independent engine imports')
 
+      - name: Run incremental refresh safety tests
+        working-directory: v7_4
+        run: python -m unittest -v test_incremental_refresh
+
+
+
           print('ALL V8.3 DEVELOPMENT TESTS PASSED')
           PY
