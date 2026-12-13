@@ -16,3 +16,8 @@ jobs:
       - name: Test isolated publication
         working-directory: v7_4
         run: python -m unittest -v test_incremental_publish
+        
+      - name: Test Oracle incremental storage adapter
+        working-directory: v7_4
+        run: python -m unittest -v test_oracle_incremental_storage
+
