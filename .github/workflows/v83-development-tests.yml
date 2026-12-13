@@ -1,0 +1,173 @@
+
+name: V8.3 Development Tests
+
+on:
+  push:
+    branches:
+      - v8.3-development
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration-tests:
+    if: github.ref == 'refs/heads/v8.3-development'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout development code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install -r v7_4/requirements.txt
+          pip install httpx
+
+      - name: Validate Python syntax
+        run: python -m compileall -q v7_4
+
+      - name: Run isolated integration tests
+        working-directory: v7_4
+        run: |
+          python - <<'PY'
+          import os
+          import sqlite3
+          import tempfile
+          import shutil
+          import sys
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          import oci
+          from fastapi.testclient import TestClient
+
+          os.environ['DARVAS_AUTH_USER'] = 'test-user'
+          os.environ['DARVAS_AUTH_PASSWORD'] = 'test-password'
+          for key in list(os.environ):
+              if key.startswith('OCI_'):
+                  del os.environ[key]
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              shutil.copy('app.py', root / 'app.py')
+              shutil.copytree('engines', root / 'engines')
+              shutil.copytree('static', root / 'static')
+              sys.path.insert(0, str(root))
+
+              seed = root / 'seed.db'
+              with sqlite3.connect(seed) as db:
+                  db.execute('''CREATE TABLE bars(
+                      symbol TEXT, day TEXT,
+                      open REAL, high REAL, low REAL,
+                      close REAL, volume REAL,
+                      PRIMARY KEY(symbol, day))''')
+
+              payload = seed.read_bytes()
+
+              class FakeOracle:
+                  def get_object(self, ns, bucket, name):
+                      if name == 'snapshots/darvas.db':
+                          return SimpleNamespace(
+                              data=SimpleNamespace(
+                                  raw=SimpleNamespace(
+                                      stream=lambda *a, **k: iter([payload])
+                                  )
+                              )
+                          )
+                      if name == 'personal/v82/state.json':
+                          raise oci.exceptions.ServiceError(
+                              404, 'NotFound', {}, 'Test fixture'
+                          )
+                      raise AssertionError('Unexpected object: ' + name)
+
+                  def put_object(self, *args, **kwargs):
+                      raise AssertionError('Cloud writes forbidden')
+
+              for key in (
+                  'OCI_REGION', 'OCI_BUCKET_NAME', 'OCI_NAMESPACE',
+                  'OCI_TENANCY_OCID', 'OCI_USER_OCID',
+                  'OCI_FINGERPRINT', 'OCI_PRIVATE_KEY'
+              ):
+                  os.environ[key] = 'test-only'
+
+              with patch('oci.config.validate_config'), \
+                   patch('oci.object_storage.ObjectStorageClient',
+                         return_value=FakeOracle()):
+                  import app
+
+                  auth = ('test-user', 'test-password')
+
+                  with TestClient(app.app) as client:
+                      assert client.get('/health').status_code == 200
+                      assert client.head('/health').status_code == 200
+                      assert client.get('/').status_code == 401
+                      assert client.get('/api/market/freshness').status_code == 401
+                      assert client.get('/', auth=auth).status_code == 200
+                      print('PASS: Health and authentication')
+
+                      with app.conn() as db:
+                          db.executemany(
+                              '''INSERT INTO market_universe
+                              (symbol, active, eligible)
+                              VALUES (?, ?, ?)''',
+                              [('AAA',1,1), ('BBB',1,1),
+                               ('CCC',1,1), ('DDD',1,0)]
+                          )
+                          db.executemany(
+                              'INSERT INTO bars VALUES (?,?,?,?,?,?,?)',
+                              [('AAA','2026-12-11',10,11,9,10,100),
+                               ('BBB','2026-12-10',10,11,9,10,100),
+                               ('DDD','2026-12-11',10,11,9,10,100)]
+                          )
+                          db.commit()
+                          assert db.execute(
+                              'PRAGMA integrity_check'
+                          ).fetchone()[0] == 'ok'
+
+                      response = client.get(
+                          '/api/market/freshness', auth=auth
+                      )
+                      assert response.status_code == 200
+                      result = response.json()
+                      assert result['eligible'] == 3
+                      assert result['fresh'] == 1
+                      assert result['older'] == 1
+                      assert result['missing'] == 1
+                      assert result['historical_records'] == 3
+                      assert result['latest_stored_session'] == '2026-12-11'
+                      assert result['coverage_percent'] == 33.3333
+                      print('PASS: Market freshness calculations')
+
+                      sync = client.get('/api/sync/status', auth=auth)
+                      assert sync.status_code == 200
+                      assert sync.json()['market_freshness'] == result
+                      print('PASS: Synchronization reporting')
+
+                      storage = client.get('/api/storage/status', auth=auth)
+                      assert storage.status_code == 200
+                      assert storage.json()['oracle_restore'] == 'ok'
+                      print('PASS: Simulated Oracle restoration')
+
+                      assert client.post(
+                          '/api/sync/batch', auth=auth
+                      ).status_code == 409
+
+                      assert client.post(
+                          '/api/download', auth=auth,
+                          json={'symbols':['AAA'], 'period':'1y'}
+                      ).status_code == 409
+                      print('PASS: Render market download protection')
+
+                      assert callable(app.v75_classic)
+                      assert callable(app.v75_recovery)
+                      print('PASS: Independent engine imports')
+
+          print('ALL V8.3 DEVELOPMENT TESTS PASSED')
+          PY
