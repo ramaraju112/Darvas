@@ -26,6 +26,7 @@ jobs:
       OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
       BATCH_SIZE: "40"
       TARGET_COVERAGE: "99"
+      MAX_SINGLE_RETRIES: "120"
 
     steps:
       - uses: actions/setup-python@v5
@@ -146,7 +147,12 @@ jobs:
               schedule.market_close <= now
           ]
 
+          if completed.empty:
+              raise RuntimeError("No completed trading session")
           target = completed.index[-1].strftime("%Y-%m-%d")
+
+          if any(last_day and last_day > target for _,last_day in universe):
+              raise RuntimeError("Production contains dates after target session; review required")
 
           end = (
               pd.Timestamp(target) + pd.Timedelta(days=1)
@@ -174,7 +180,34 @@ jobs:
           manifests = []
           batch_number = 0
           failures = {}
+          attempts = {}
           new_records = 0
+
+          # Explicit US share-class aliases observed in run 49960949877.
+          # Keep the original universe symbol in every SQLite/staged record.
+          # Do not blindly replace every dot: it can denote an exchange suffix.
+          aliases = {
+              symbol: symbol.replace(".", "-") for symbol in (
+                  "BRK.A", "BRK.B", "AKO.A", "AKO.B", "BH.A", "TAP.A",
+                  "CRD.A", "CRD.B", "BIO.B", "BF.A", "BF.B", "AGM.A",
+                  "HVT.A", "MKC.V", "GEF.B", "HEI.A", "WSO.B", "MOG.A",
+                  "MOG.B", "UHAL.B", "CIG.C", "LEN.B", "GTN.A",
+              )
+          }
+          provider_symbols = {s: aliases.get(s,s) for s,_ in universe}
+          reverse = {}
+          for symbol,provider in provider_symbols.items():
+              reverse.setdefault(provider,[]).append(symbol)
+          blocked = {
+              s for names in reverse.values() if len(names) > 1 for s in names
+          }
+          for s in blocked:
+              if s in pending:
+                  failures[s] = "Provider ticker collision; manual review required"
+
+          print("Configured provider aliases:",
+                sum(s != p for s,p in provider_symbols.items()))
+          print("Colliding symbols blocked:", sorted(blocked))
 
           def start_date(last_day):
               if last_day:
@@ -193,6 +226,10 @@ jobs:
                   return []
 
               rows = []
+              seen_days = set()
+
+              if not frame.columns.is_unique:
+                  raise ValueError("Duplicate OHLCV columns")
 
               for date, r in frame.iterrows():
                   day = pd.Timestamp(date).strftime("%Y-%m-%d")
@@ -222,6 +259,9 @@ jobs:
                   if h < max(o,l,c) or l > min(o,h,c):
                       continue
 
+                  if day in seen_days:
+                      raise ValueError("Duplicate provider session")
+                  seen_days.add(day)
                   rows.append(
                       (symbol,day,o,h,l,c,int(v))
                   )
@@ -287,44 +327,59 @@ jobs:
               })
 
           def process_batch(symbols):
-              start = min(
-                  start_date(pending[s]) for s in symbols
-              )
+              symbols = [s for s in symbols if s not in blocked and s not in fresh]
+              if not symbols:
+                  return
+              providers = [provider_symbols[s] for s in symbols]
+              start = min(start_date(pending[s]) for s in symbols)
+              for symbol in symbols:
+                  attempts[symbol] = attempts.get(symbol,0) + 1
 
               try:
                   data = yf.download(
-                      tickers=symbols,
+                      tickers=providers,
                       start=start,
                       end=end,
                       interval="1d",
                       auto_adjust=False,
                       group_by="ticker",
-                      threads=4,
+                      threads=4 if len(providers)>1 else False,
                       progress=False,
                       timeout=30
                   )
               except Exception as exc:
                   for symbol in symbols:
-                      failures[symbol] = type(exc).__name__
+                      failures[symbol] = "Download error: " + type(exc).__name__
                   return
 
               rows = []
-
               for symbol in symbols:
+                  provider = provider_symbols[symbol]
                   try:
+                      if data is None or data.empty:
+                          failures[symbol] = "Provider returned no data"
+                          continue
                       if isinstance(data.columns, pd.MultiIndex):
-                          frame = data[symbol]
-                      else:
+                          # group_by=ticker must identify the requested symbol.
+                          if provider not in data.columns.get_level_values(0):
+                              failures[symbol] = "Provider ticker missing from response"
+                              continue
+                          frame = data[provider]
+                      elif len(providers) == 1:
+                          # Only a single requested ticker may use flat columns.
                           frame = data
+                      else:
+                          failures[symbol] = "Ambiguous multi-ticker response; refused"
+                          continue
 
-                      records = valid_rows(
-                          symbol, frame, pending[symbol]
-                      )
-
+                      records = valid_rows(symbol,frame,pending[symbol])
                       rows.extend(records)
-
+                      failures[symbol] = (
+                          "Target session missing" if records
+                          else "No valid new OHLCV rows"
+                      )
                   except Exception as exc:
-                      failures[symbol] = type(exc).__name__
+                      failures[symbol] = "Invalid response: " + type(exc).__name__
 
               save_batch(rows)
 
@@ -338,61 +393,54 @@ jobs:
 
                   if latest == target:
                       fresh.add(symbol)
-                      failures.pop(symbol, None)
-                  else:
-                      failures[symbol] = "Latest session missing"
+                      failures.pop(symbol,None)
 
-          # Group symbols by existing history date.
-          # This avoids requesting ten years of data
-          # for every stock in a mixed batch.
+          def grouped_batches(symbols,size):
+              # Group by current last day in every round, not just first pass.
+              groups = {}
+              for symbol in sorted(symbols):
+                  if symbol in blocked or symbol in fresh:
+                      continue
+                  groups.setdefault(pending[symbol],[]).append(symbol)
+              for group in groups.values():
+                  for i in range(0,len(group),size):
+                      yield group[i:i+size]
 
-          ordered = sorted(
-              pending,
-              key=lambda s: pending[s] or ""
-          )
+          for batch in grouped_batches(pending,batch_size):
+              process_batch(batch)
+              print(
+                  "Progress:", len(fresh), "/", total, "fresh;",
+                  "new records:", new_records, flush=True
+              )
+              time.sleep(1)
 
-          groups = {}
-
-          for symbol in ordered:
-              key = pending[symbol] or "NO_HISTORY"
-              groups.setdefault(key, []).append(symbol)
-
-          for group in groups.values():
-              for i in range(0,len(group),batch_size):
-                  batch = group[i:i+batch_size]
-
-                  process_batch(batch)
-
-                  print(
-                      "Progress:",
-                      len(fresh), "/", total,
-                      "fresh;",
-                      "new records:", new_records,
-                      flush=True
-                  )
-
-                  time.sleep(1)
-
-          # Retry stocks that remain stale.
-
+          # Two small-batch retries, followed by a bounded individual retry
+          # to distinguish provider-level missing data from batch ambiguity.
           for attempt in range(1,3):
-              remaining = [
-                  s for s in pending if s not in fresh
-              ]
-
+              remaining = [s for s in pending if s not in fresh and s not in blocked]
               if not remaining:
                   break
-
-              print(
-                  "Retry round:", attempt,
-                  "Remaining:", len(remaining)
-              )
-
+              print("Retry round:",attempt,"Remaining:",len(remaining),flush=True)
               time.sleep(15*attempt)
-
-              for i in range(0,len(remaining),10):
-                  process_batch(remaining[i:i+10])
+              for batch in grouped_batches(remaining,10):
+                  process_batch(batch)
                   time.sleep(2)
+
+          remaining = [s for s in pending if s not in fresh and s not in blocked]
+          cap = int(os.environ["MAX_SINGLE_RETRIES"])
+          if remaining:
+              print("Individual retry:",min(cap,len(remaining)),
+                    "of",len(remaining),flush=True)
+              # Start with previously failing class-share aliases.
+              remaining.sort(key=lambda s:(s not in aliases,s))
+              for symbol in remaining[:cap]:
+                  process_batch([symbol])
+                  time.sleep(1)
+              for symbol in remaining[cap:]:
+                  failures[symbol] = (
+                      failures.get(symbol,"Not fresh") +
+                      "; individual retry cap reached"
+                  )
 
           after = db.execute(
               "SELECT COUNT(*) FROM bars"
@@ -409,7 +457,9 @@ jobs:
           remaining = [
               {
                   "symbol": s,
+                  "provider_symbol": provider_symbols[s],
                   "latest": pending.get(s),
+                  "attempts": attempts.get(s,0),
                   "reason": failures.get(s,"Not fresh")
               }
               for s,_ in universe if s not in fresh
@@ -445,6 +495,10 @@ jobs:
               "base_etag": original,
               "coverage_target_met": passed,
               "incremental_objects": manifests,
+              "provider_aliases": {
+                  s: provider for s,provider in provider_symbols.items()
+                  if s != provider
+              },
               "remaining_symbols": remaining,
               "status": "STAGED" if passed else "INCOMPLETE"
           }
@@ -478,6 +532,9 @@ jobs:
           print("Production backup unchanged: YES")
           print("Manifest:", prefix+"manifest.json")
           print("Status:", report["status"])
+          print("Stale symbol detail (also in import-report.json):")
+          for item in remaining:
+              print(json.dumps(item,sort_keys=True))
 
           with open(
               os.environ["GITHUB_STEP_SUMMARY"],"a"
