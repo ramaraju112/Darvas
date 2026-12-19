@@ -1,0 +1,204 @@
+name: V8.2 Data Availability Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install market data dependencies
+        run: pip install yfinance==1.8.0 pandas==3.1.1 pandas-market-calendars==5.7.0
+
+      - name: Compare historical and latest completed session
+        run: |
+          python - <<'PY'
+          import json
+          import math
+          import os
+          import time
+          from collections import Counter
+          import pandas as pd
+          import pandas_market_calendars as mcal
+          import yfinance as yf
+
+          # No Oracle connection or writes. Small, fixed, mixed sample.
+          groups = {
+              "missing_latest_in_previous_run": {
+                  "ACN":"ACN","SBUX":"SBUX","SPGI":"SPGI","OSCR":"OSCR",
+                  "PINS":"PINS","RDW":"RDW","BRK.A":"BRK-A","AGM.A":"AGM-A",
+                  "MOG.B":"MOG-B","TAP.A":"TAP-A","MKC.V":"MKC-V",
+              },
+              "older_gaps_in_previous_run": {
+                  "AES":"AES","TECH":"TECH","VAL":"VAL","NXTC":"NXTC",
+              },
+              "comparison_not_in_previous_stale_list": {
+                  "AAPL":"AAPL","MSFT":"MSFT","NVDA":"NVDA","MU":"MU",
+                  "ORCL":"ORCL","INTC":"INTC","SEZL":"SEZL","NKE":"NKE",
+                  "BRK.B":"BRK-B","LEN.B":"LEN-B",
+              },
+          }
+          reference = "2026-12-17"
+          now = pd.Timestamp.now(tz="UTC")
+          start_calendar = min(pd.Timestamp(reference).date(), (now-pd.Timedelta(days=30)).date())
+          schedule=mcal.get_calendar("NYSE").schedule(start_date=start_calendar,end_date=now.date())
+          completed=schedule[schedule.market_close <= now]
+          if completed.empty:
+              raise RuntimeError("No completed exchange session")
+          target=completed.index[-1].strftime("%Y-%m-%d")
+          close=completed.iloc[-1]["market_close"]
+          elapsed_hours=round((now-close).total_seconds()/3600,2)
+          start=(min(pd.Timestamp(reference),pd.Timestamp(target))-pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+          end=(max(pd.Timestamp(reference),pd.Timestamp(target))+pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+          symbols={s:(p,g) for g,members in groups.items() for s,p in members.items()}
+          providers=[p for p,g in symbols.values()]
+          fields=["Open","High","Low","Close","Volume"]
+
+          print("UTC now:",now.isoformat())
+          print("Central now:",now.tz_convert("America/Chicago").isoformat())
+          print("Previous failed session:",reference)
+          print("Latest completed session:",target)
+          print("Hours since latest regular close:",elapsed_hours)
+          print("Query interval:",start,"through",end,"(end exclusive)")
+
+          def probe(names):
+              try:
+                  return yf.download(
+                      tickers=names,start=start,end=end,interval="1d",
+                      auto_adjust=False,group_by="ticker",
+                      threads=4 if len(names)>1 else False,
+                      progress=False,timeout=25,
+                  ), None
+              except Exception as exc:
+                  return None, type(exc).__name__
+
+          def inspect(frame, provider, requested_count, error):
+              result={"returned_dates":[],"valid_dates":[],"invalid_dates":{}}
+              if error:
+                  result["error"]="Download error: "+error
+                  return result
+              if frame is None or frame.empty:
+                  result["error"]="Provider returned empty frame"
+                  return result
+              if isinstance(frame.columns,pd.MultiIndex):
+                  if provider not in frame.columns.get_level_values(0):
+                      result["error"]="Requested ticker not in first column level"
+                      return result
+                  frame=frame[provider]
+              elif requested_count != 1:
+                  result["error"]="Ambiguous flat multi-ticker response"
+                  return result
+              if not frame.columns.is_unique:
+                  result["error"]="Duplicate OHLCV columns"
+                  return result
+              absent=[f for f in fields if f not in frame.columns]
+              if absent:
+                  result["error"]="Missing OHLCV columns: "+",".join(absent)
+                  return result
+              seen=set()
+              valid=set()
+              dates=set()
+              for index,row in frame.iterrows():
+                  stamp=pd.Timestamp(index)
+                  if pd.isna(stamp):
+                      result["error"]="Invalid timestamp encountered"
+                      continue
+                  day=stamp.strftime("%Y-%m-%d")
+                  dates.add(day)
+                  if day in seen:
+                      result["invalid_dates"][day]="Duplicate provider date"
+                      valid.discard(day)
+                      continue
+                  seen.add(day)
+                  try:
+                      values=[float(row[f]) for f in fields]
+                  except (TypeError,ValueError,KeyError):
+                      result["invalid_dates"][day]="Non-numeric or missing OHLCV"
+                      continue
+                  op,hi,lo,cl,vol=values
+                  if not all(math.isfinite(x) for x in values):
+                      invalid=[f for f,v in zip(fields,values) if not math.isfinite(v)]
+                      result["invalid_dates"][day]="Non-finite values: "+",".join(invalid)
+                  elif min(op,hi,lo,cl)<=0:
+                      result["invalid_dates"][day]="Non-positive OHLC price"
+                  elif vol<0:
+                      result["invalid_dates"][day]="Negative volume"
+                  elif hi<max(op,lo,cl) or lo>min(op,hi,cl):
+                      result["invalid_dates"][day]="Inconsistent price range"
+                  else:
+                      valid.add(day)
+              result["returned_dates"]=sorted(dates)
+              result["valid_dates"]=sorted(valid)
+              return result
+
+          def status(data,session):
+              if session in data["valid_dates"]:
+                  return "VALID"
+              if session in data["invalid_dates"]:
+                  return "INVALID: "+data["invalid_dates"][session]
+              if data.get("error"):
+                  return "ERROR: "+data["error"]
+              return "SESSION_MISSING"
+
+          batch,batch_error=probe(providers)
+          results=[]
+          for s,(p,g) in symbols.items():
+              b=inspect(batch,p,len(providers),batch_error)
+              single,single_error=probe([p])
+              i=inspect(single,p,1,single_error)
+              result={
+                  "symbol":s,"provider_symbol":p,"group":g,
+                  "batch_reference":status(b,reference),"single_reference":status(i,reference),
+                  "batch_latest":status(b,target),"single_latest":status(i,target),
+                  "batch_details":b,"single_details":i,
+              }
+              results.append(result)
+              print(json.dumps(result,sort_keys=True),flush=True)
+              time.sleep(0.6)
+
+          counts={key:dict(Counter(r[key] for r in results))
+                  for key in ("batch_reference","single_reference","batch_latest","single_latest")}
+          report={
+              "utc_now":now.isoformat(),"latest_close":close.isoformat(),
+              "hours_since_close":elapsed_hours,
+              "previous_failed_session":reference,"latest_completed_session":target,
+              "start_inclusive":start,"end_exclusive":end,
+              "sample_count":len(results),"summary":counts,"symbols":results,
+              "note":"Sample only. No Oracle access, merges, changes to production, or market-wide coverage claim.",
+          }
+          with open("data-availability-report.json","w") as f:
+              json.dump(report,f,indent=2)
+          print("=== DIAGNOSTIC SUMMARY ===")
+          print(json.dumps(counts,indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("# V8.2 Data Availability Diagnostic\n\n")
+              f.write(f"- Date/time UTC: {now.isoformat()}\n")
+              f.write(f"- Previous failed session: {reference}\n")
+              f.write(f"- Latest completed session: {target}\n")
+              f.write(f"- Hours since close: {elapsed_hours}\n")
+              f.write(f"- Sample tickers: {len(results)}\n")
+              f.write("- Read-only diagnostic; no Oracle access.\n\n")
+              f.write("| Symbol | Group | Batch Dec 17 | Individual Dec 17 | Batch latest | Individual latest |\n")
+              f.write("|---|---|---|---|---|---|\n")
+              for r in results:
+                  f.write("| "+" | ".join(str(r[k]).replace("|","/") for k in
+                      ["symbol","group","batch_reference","single_reference","batch_latest","single_latest"])+" |\n")
+              f.write("\nA green workflow means the diagnostic completed, not that market coverage passed.\n")
+          PY
+
+      - name: Upload diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v82-data-availability-report
+          path: data-availability-report.json
+          if-no-files-found: warn
+          retention-days: 14
