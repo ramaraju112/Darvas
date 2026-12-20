@@ -3,8 +3,11 @@ name: V8.2 Automatic Daily Sync
 
 on:
   schedule:
-    - cron: '10 21 * * 1-5'
-    - cron: '10 22 * * 1-5'
+    # UTC Tue-Sat = Mon-Fri US evenings, then next-morning catch-up.
+    # Central: 9:20 PM CST / 10:20 PM CDT.
+    - cron: '20 3 * * 2-6'
+    # Central: 6:20 AM CST / 7:20 AM CDT.
+    - cron: '20 12 * * 2-6'
 
   workflow_dispatch:
     inputs:
@@ -70,12 +73,21 @@ jobs:
           if completed.empty:
               raise RuntimeError("No completed trading session found")
           target = completed.index[-1].strftime("%Y-%m-%d")
+          close = completed.iloc[-1]["market_close"]
+          elapsed_hours = (now-close).total_seconds()/3600
+          scheduled = os.environ["EVENT_NAME"] == "schedule"
+          # Defensive delay gate for scheduled execution; manual runs remain
+          # available for validation / recovery. The 99% gate still applies.
+          proceed = not scheduled or elapsed_hours >= 4
           print("Central time:", now.tz_convert("America/Chicago"))
           print("Latest completed session:", target)
+          print("Hours since regular close:", round(elapsed_hours,2))
           print("Weekend and holiday catch-up enabled")
-          print("Proceed: True")
+          print("Proceed:", proceed)
+          if not proceed:
+              print("Scheduled execution too soon after market close; next schedule will retry.")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write("proceed=true\n")
+              f.write(f"proceed={str(proceed).lower()}\n")
               f.write(f"target_session={target}\n")
           PY
 
