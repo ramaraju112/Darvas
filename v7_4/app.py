@@ -3,7 +3,9 @@ from pathlib import Path
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import secrets
-from contextlib import closing
+import asyncio
+import logging
+from contextlib import closing, asynccontextmanager
 import csv, io, json, os, sqlite3, threading, time, re
 import numpy as np
 import pandas as pd
@@ -13,13 +15,27 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Header
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from market_snapshot import (
+    RequestDrain, utc_now, market_stats, remote_candidate, promote_candidate,
+    latest_completed_session, freshness_status, block_stale_signal,
+)
 
 ROOT=Path(__file__).resolve().parent
 DATA=ROOT/'data'; DATA.mkdir(exist_ok=True)
 DB=DATA/'darvas.db'
 DEFAULT=['ORCL','ACN','INTC','NKE','SEZL','MSFT','NVDA','PLTR','AMD','META','AMZN','AVGO','SPY','QQQ']
 LOCK=threading.Lock()
-app=FastAPI(title='Darvas V7.4 — Browser MVP',version='0.1.0')
+REQUEST_DRAIN=RequestDrain()
+
+@asynccontextmanager
+async def app_lifespan(_: FastAPI):
+    await start_snapshot_refresh()
+    try:
+        yield
+    finally:
+        await stop_snapshot_refresh()
+
+app=FastAPI(title='Darvas V7.4 — Browser MVP',version='0.1.0',lifespan=app_lifespan)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 
 from fastapi import Request
@@ -27,6 +43,8 @@ from fastapi.responses import Response
 import base64
 @app.middleware('http')
 async def require_auth(request: Request, call_next):
+    if request.url.path == '/health' and request.method in ('GET','HEAD'):
+        return await call_next(request)
     user = os.getenv('DARVAS_AUTH_USER')
     password = os.getenv('DARVAS_AUTH_PASSWORD')
     if not user or not password:
@@ -34,7 +52,16 @@ async def require_auth(request: Request, call_next):
     expected = 'Basic '+base64.b64encode((user+':'+password).encode()).decode()
     if not secrets.compare_digest(request.headers.get('authorization','').encode(), expected.encode()):
         return Response('Authentication required', status_code=401, headers={'WWW-Authenticate':'Basic realm="Darvas"'})
+    # Drain database-consuming requests before atomically replacing SQLite.
+    if request.url.path.startswith('/api/'):
+        async with REQUEST_DRAIN.request():
+            return await call_next(request)
     return await call_next(request)
+
+
+@app.api_route('/health',methods=['GET','HEAD'])
+def health():
+    return {'status':'ok'}
 
 
 def conn():
@@ -140,16 +167,20 @@ def early_recovery_engine(d):
 
 def signal(symbol):
     df=history(symbol)
+    expected=latest_completed_session()
     if len(df)<65:
         return {'symbol':symbol,'status':'DATA_INCOMPLETE','bars':len(df),
                 'darvas_watch':False,'recovery_watch':False,'recovery_discovery':False,
                 'darvas':{'stage':'DATA_INCOMPLETE'},'recovery':{'stage':'DATA_INCOMPLETE'},
+                'date':str(df.iloc[-1]['day']) if len(df) else None,
+                'freshness_status':freshness_status(str(df.iloc[-1]['day']) if len(df) else None,expected),
+                'expected_session':expected,
                 'reason':'At least 65 daily bars required for screening'}
     d=indicators(df); last=d.iloc[-1]
     darvas=classic_darvas_engine(d)
     recovery=early_recovery_engine(d)
     slope=float(last.hma_slope3) if pd.notna(last.hma_slope3) else None
-    return {'symbol':symbol,'status':'RESEARCH_ONLY','date':str(last.day),
+    return block_stale_signal({'symbol':symbol,'status':'RESEARCH_ONLY','date':str(last.day),
         'price':round(float(last['close']),3),'bars':len(d),
         'darvas_watch':darvas['watch'],'recovery_watch':recovery['watch'],
         'recovery_discovery':recovery['discovery'],
@@ -163,9 +194,9 @@ def signal(symbol):
         'atr14':round(float(last.atr14),3) if pd.notna(last.atr14) else None,
         'rvol20':round(float(last.rvol20),2) if pd.notna(last.rvol20) else None,
         'data_age_days':(datetime.now(timezone.utc).date()-pd.Timestamp(last.day).date()).days,
-        'reason':'Separate provisional Darvas breakout and independent recovery discovery; neither is a verified entry signal'}
+        'reason':'Separate provisional Darvas breakout and independent recovery discovery; neither is a verified entry signal'},expected)
 
-# V7.5 shadow research API. Existing V7.4 signals, caches, and sync remain unchanged.
+# V7.5 shadow research API. Stale data is blocked from provisional watches.
 from engines.v75 import classic as v75_classic, recovery as v75_recovery, VERSION as V75_ENGINE_VERSION
 
 @app.get('/api/v75/shadow/{symbol}')
@@ -177,12 +208,17 @@ def v75_shadow(symbol: str):
                 'status': 'DATA_INCOMPLETE', 'bars': len(df),
                 'classic': {'stage': 'DATA_INCOMPLETE'},
                 'recovery': {'stage': 'DATA_INCOMPLETE'}}
+    expected=latest_completed_session()
+    day=str(df.iloc[-1]['day'])
+    if freshness_status(day,expected)!='CURRENT':
+        return block_stale_signal({'symbol':symbol,'version':V75_ENGINE_VERSION,
+            'date':day,'bars':len(df),'classic':{},'recovery':{}},expected)
     d = indicators(df)
     return {'symbol': symbol, 'version': V75_ENGINE_VERSION,
             'status': 'SHADOW_RESEARCH_ONLY', 'date': str(d.iloc[-1]['day']),
             'bars': len(d), 'classic': v75_classic(d),
-            'recovery': v75_recovery(d),
-            'warning': 'Experimental independent V7.5 engines; no trading recommendation. Existing V7.4 endpoints unchanged.'}
+            'recovery': v75_recovery(d),'freshness_status':'CURRENT','expected_session':expected,
+            'warning': 'Experimental independent V7.5 engines; no trading recommendation.'}
 
 class Download(BaseModel):
     symbols:list[str]=DEFAULT
@@ -499,13 +535,14 @@ def scan():
     # Cached screening avoids recalculating thousands of 10-year histories on every page view.
     cached=rows('''SELECT s.symbol,s.payload FROM screen_cache s LEFT JOIN market_universe u ON u.symbol=s.symbol
                    WHERE u.active=1 AND u.eligible=1 ORDER BY s.symbol''')
+    expected=latest_completed_session()
     results=[]
     for item in cached:
         try:
             if item['symbol'] not in ('SPY','QQQ'):
                 result=json.loads(item['payload'])
                 if result.get('date'): result['data_age_days']=(datetime.now(timezone.utc).date()-pd.Timestamp(result['date']).date()).days
-                results.append(result)
+                results.append(block_stale_signal(result,expected))
         except (ValueError, TypeError): continue
     # Existing symbols from before this upgrade are lazily cached, bounded per request.
     uncached=rows("""SELECT DISTINCT b.symbol FROM bars b LEFT JOIN screen_cache s ON s.symbol=b.symbol
@@ -535,6 +572,7 @@ def v75_scan(offset: int = 0, limit: int = 20):
         JOIN market_universe u ON u.symbol=b.symbol
         WHERE u.active=1 AND u.eligible=1 AND b.symbol NOT IN ('SPY','QQQ')
         ORDER BY b.symbol LIMIT ? OFFSET ?""", (limit, offset))
+    expected=latest_completed_session()
     output=[]
     for item in symbols:
         symbol=item['symbol']
@@ -545,9 +583,15 @@ def v75_scan(offset: int = 0, limit: int = 20):
                                'classic':{'stage':'DATA_INCOMPLETE','watch':False,'score':0},
                                'recovery':{'stage':'DATA_INCOMPLETE','watch':False,'discovery':False,'score':0}})
                 continue
+            day=str(df.iloc[-1]['day'])
+            if freshness_status(day,expected)!='CURRENT':
+                output.append(block_stale_signal({'symbol':symbol,'bars':len(df),
+                    'date':day,'classic':{},'recovery':{}},expected))
+                continue
             d=indicators(df)
             latest=d.iloc[-1]
             output.append({'symbol':symbol,'bars':len(d),'status':'SHADOW_RESEARCH_ONLY',
+                           'freshness_status':'CURRENT','expected_session':expected,
                            'date':str(latest['day']),
                            'price':round(float(latest['close']),3),
                            'data_age_days':(datetime.now(timezone.utc).date()-pd.Timestamp(latest['day']).date()).days,
@@ -558,6 +602,7 @@ def v75_scan(offset: int = 0, limit: int = 20):
             output.append({'symbol':symbol,'status':'CALCULATION_ERROR',
                            'error_type':type(exc).__name__})
     return {'version':V75_ENGINE_VERSION,'mode':'SHADOW_RESEARCH_ONLY',
+            'snapshot_revision':SNAPSHOT_STATE['last_loaded_utc'],'expected_session':expected,
             'offset':offset,'limit':limit,'total_stored_eligible':total,
             'processed':len(output),'next_offset':offset+len(output) if offset+len(output)<total else None,
             'results':output,
@@ -696,6 +741,11 @@ def oracle_client():
 # SQLite's backup API makes a transactionally consistent copy even if the DB is in use.
 ORACLE_DB_OBJECT = 'snapshots/darvas.db'
 STORAGE_STATE = {'restore': 'not_attempted', 'backup': 'not_attempted'}
+SNAPSHOT_STATE = {'etag':None,'stats':None,'refresh_status':'STARTING',
+                  'last_checked_utc':None,'last_loaded_utc':None,'refresh_error':None}
+REFRESH_TASK=None
+REFRESH_WAKE=None
+REFRESH_INTERVAL_SECONDS=900
 
 PERSONAL_OBJECT = 'personal/v82/state.json'
 PERSONAL_TABLES = ('positions', 'notes', 'alerts')
@@ -766,7 +816,11 @@ def oracle_restore_database():
             table_names = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if 'bars' not in table_names:
                 raise RuntimeError('Oracle snapshot has no bars table')
+        etag=result.headers.get('etag')
+        if not etag:
+            raise RuntimeError('Oracle snapshot missing ETag')
         os.replace(temporary_path, DB)
+        SNAPSHOT_STATE.update(etag=etag,last_loaded_utc=utc_now())
         STORAGE_STATE['restore'] = 'ok'
     finally:
         temporary_path.unlink(missing_ok=True)
@@ -785,6 +839,104 @@ restore_personal_state()
 with closing(conn()) as c:
     c.execute("DELETE FROM screen_cache WHERE COALESCE(json_extract(payload,'$.date'),'') != COALESCE((SELECT MAX(day) FROM bars WHERE bars.symbol=screen_cache.symbol),'')")
     c.commit()
+
+# Startup restores the Oracle snapshot and personal state as before. Record the
+# actual local snapshot identity, then check for changes only while Render is awake.
+SNAPSHOT_STATE.update(stats=market_stats(DB,check=False),refresh_status='READY')
+
+
+def _stage_new_snapshot():
+    return remote_candidate(
+        oracle_client(),os.environ['OCI_NAMESPACE'].strip(),
+        os.environ['OCI_BUCKET_NAME'].strip(),ORACLE_DB_OBJECT,DATA,
+        SNAPSHOT_STATE['etag'],SNAPSHOT_STATE['stats'],latest_completed_session(),
+    )
+
+
+def _promote_download(path,etag,stats):
+    if not LOCK.acquire(blocking=False):
+        raise RuntimeError('Local update in progress; try again later')
+    try:
+        if STORAGE_STATE['backup']=='personal_state_failed':
+            raise RuntimeError('Unresolved personal-state cloud-save failure')
+        def verify_current():
+            head=oracle_client().head_object(
+                os.environ['OCI_NAMESPACE'].strip(),
+                os.environ['OCI_BUCKET_NAME'].strip(),ORACLE_DB_OBJECT)
+            if head.headers['etag']!=etag:
+                raise RuntimeError('Oracle changed again before local promotion')
+        promote_candidate(path,DB,before_replace=verify_current)
+        SNAPSHOT_STATE.update(etag=etag,stats=stats,last_loaded_utc=utc_now(),
+                              refresh_status='REFRESHED',refresh_error=None)
+    finally:
+        LOCK.release()
+
+
+async def _refresh_once():
+    path=None
+    SNAPSHOT_STATE.update(last_checked_utc=utc_now(),refresh_status='CHECKING',refresh_error=None)
+    try:
+        if STORAGE_STATE['backup']=='personal_state_failed':
+            SNAPSHOT_STATE.update(refresh_status='BLOCKED_PERSONAL_BACKUP',
+                                  refresh_error='Resolve failed personal-state backup first')
+            return
+        candidate=await asyncio.to_thread(_stage_new_snapshot)
+        if candidate is None:
+            SNAPSHOT_STATE.update(refresh_status='UP_TO_DATE',refresh_error=None)
+            return
+        path,etag,stats=candidate
+        SNAPSHOT_STATE['refresh_status']='VALIDATED_AWAITING_PROMOTION'
+        async with REQUEST_DRAIN.promotion():
+            SNAPSHOT_STATE['refresh_status']='PROMOTING'
+            # Cancellation cannot release the request drain mid-promotion.
+            task=asyncio.create_task(asyncio.to_thread(_promote_download,path,etag,stats))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+    except Exception as exc:
+        logging.exception('Market snapshot refresh failed; existing data retained')
+        SNAPSHOT_STATE.update(refresh_status='REFRESH_FAILED',refresh_error=type(exc).__name__)
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+
+async def _refresh_loop():
+    while True:
+        await _refresh_once()
+        try:
+            await asyncio.wait_for(REFRESH_WAKE.wait(),timeout=REFRESH_INTERVAL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+        REFRESH_WAKE.clear()
+        await asyncio.sleep(15)  # coalesce/skips rapid manual check requests
+
+
+async def start_snapshot_refresh():
+    global REFRESH_TASK,REFRESH_WAKE
+    REFRESH_WAKE=asyncio.Event()
+    REFRESH_TASK=asyncio.create_task(_refresh_loop())
+
+
+async def stop_snapshot_refresh():
+    if REFRESH_TASK is not None:
+        REFRESH_TASK.cancel()
+        try:
+            await REFRESH_TASK
+        except asyncio.CancelledError:
+            pass
+
+
+@app.post('/api/storage/refresh')
+async def queue_snapshot_check():
+    # Return before background promotion; never wait while owning a request slot.
+    if REFRESH_WAKE is None:
+        raise HTTPException(503,'Refresh worker not yet available')
+    REFRESH_WAKE.set()
+    return {'queued':True,'note':'Check queued; reload Market Data to see the result.'}
+
 
 @app.post('/api/oci/test')
 def test_oracle_storage():
@@ -816,6 +968,9 @@ def test_oracle_storage():
 @app.get('/api/storage/status')
 def storage_status():
     """Non-secret local database and Oracle backup/restore status."""
+    expected=latest_completed_session()
+    stats=SNAPSHOT_STATE['stats'] or {}
+    freshness=freshness_status(stats.get('latest_session'),expected)
     return {
         'oracle_restore': STORAGE_STATE['restore'],
         'oracle_backup': STORAGE_STATE['backup'],
@@ -823,5 +978,16 @@ def storage_status():
         'database_size_bytes': DB.stat().st_size if DB.exists() else 0,
         'stored_symbols': len(rows('SELECT DISTINCT symbol FROM bars')),
         'snapshot_object': ORACLE_DB_OBJECT,
-        'note': 'Market snapshot restored at startup. Restart service to load newer production data. Personal state saved separately; no full uploads from Render.'
+        'latest_loaded_session':stats.get('latest_session'),
+        'latest_completed_session':expected,
+        'snapshot_coverage_pct':stats.get('snapshot_coverage_pct'),
+        'eligible_symbols':stats.get('eligible_symbols'),
+        'fresh_eligible_symbols': stats.get('fresh_at_snapshot_session') if freshness=='CURRENT' else 0 if expected else None,
+        'latest_session_status':freshness,
+        'bar_count':stats.get('bar_count'),
+        'refresh_status':SNAPSHOT_STATE['refresh_status'],
+        'last_checked_utc':SNAPSHOT_STATE['last_checked_utc'],
+        'last_loaded_utc':SNAPSHOT_STATE['last_loaded_utc'],
+        'refresh_error':SNAPSHOT_STATE['refresh_error'],
+        'note': 'Read-only Oracle checks every 15 minutes while awake; validated local refresh preserves personal state. No live prices or full uploads from Render.'
     }

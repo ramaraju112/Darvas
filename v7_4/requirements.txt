@@ -6,3 +6,4 @@ numpy>=1.26,<3
 requests>=2.31,<3
 python-multipart>=0.0.9,<1
 oci>=2.120,<3
+pandas-market-calendars==5.7.0
