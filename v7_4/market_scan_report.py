@@ -123,7 +123,22 @@ def summarize(report):
     problems=[r for r in rows if r["status"]!="SHADOW_RESEARCH_ONLY"]
     def ranked(items,key,field):
         return sorted(items,key=lambda r:(-float(r.get(key,{}).get(field,0) or 0),r["symbol"]))[:TOP_LIMIT]
+    # Derive per-stage counts and top 20 from ALL evaluated stocks, not
+    # from the already truncated combined top-100 lists. The published
+    # report schema and engine rules remain unchanged.
+    def groups(key, stages):
+        result={}
+        for stage in stages:
+            members=[r for r in good if r.get(key,{}).get("stage")==stage]
+            field="prior_decline_pct" if stage=="DECLINE_MONITOR" else "score"
+            result[stage]={"count":len(members),"items":ranked(members,key,field)[:20]}
+        return result
+    strategy_groups={
+        "classic":groups("classic",("BREAKOUT_CONFIRMED","NEAR_BREAKOUT","BREAKOUT_UNCONFIRMED","BOX_CONFIRMED")),
+        "recovery":groups("recovery",("RECOVERY_WATCH","RECOVERY_EMERGING","STABILIZING","DECLINE_MONITOR"))
+    }
     return {"session":report["session"],"generated_utc":report["generated_utc"],"total":report["total"],
+            "strategy_groups":strategy_groups,"strategy_display_limit":20,
             "successful":len(good),"market_coverage_pct":report["market_coverage_pct"],
             "classic_count":len(classic_rows),"recovery_count":len(recovery_rows),"decline_count":len(decline),
             "problem_count":len(problems),"status_counts":dict(Counter(r["status"] for r in rows)),
