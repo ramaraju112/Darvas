@@ -617,6 +617,33 @@ def v75_saved_scan():
         return {'status':'UNAVAILABLE','message':'Saved research report unavailable. Check GitHub scan logs.'}
 
 
+# V8.5 reads the same rolling report. No browser-driven scans or network calls to SEC.
+from opportunity_radar import radar_ready, view as radar_view, TIERS as RADAR_TIERS
+
+@app.get('/api/v85/radar')
+def v85_radar(strategy: str = "ALL", tier: str = "ALL", symbol: str = "", offset: int = 0, limit: int = 20):
+    symbol=symbol.strip().upper()
+    if strategy not in ("ALL","CLASSIC","RECOVERY") or tier not in ("ALL",*RADAR_TIERS):
+        raise HTTPException(400,"Invalid radar filter")
+    if (symbol and not re.fullmatch(r"[A-Z0-9.^-]{1,16}",symbol)) or offset<0 or not 1<=limit<=50:
+        raise HTTPException(400,"Invalid ticker or pagination")
+    expected=latest_completed_session()
+    loaded=SNAPSHOT_STATE["stats"] or {}
+    etag=SNAPSHOT_STATE["etag"]
+    if not expected or not etag or loaded.get("latest_session")!=expected or loaded.get("snapshot_coverage_pct",0)<99:
+        return {"status":"DATA_STALE","message":"Waiting for a current validated market snapshot. No opportunity ranks shown.","expected_session":expected}
+    try:
+        report,_=read_v75_report(oracle_client(),os.environ["OCI_NAMESPACE"].strip(),
+                                 os.environ["OCI_BUCKET_NAME"].strip())
+        if not report_matches(report,etag,expected) or not radar_ready(report):
+            return {"status":"WAITING_FOR_SCAN","message":"Waiting for the V8.5 automatic GitHub research scan of this exact snapshot."}
+        if SNAPSHOT_STATE["etag"]!=etag or latest_completed_session()!=expected:
+            return {"status":"DATA_STALE","message":"Market snapshot changed. Reload the radar after synchronization."}
+        return {"status":"READY","report":radar_view(report,strategy,tier,symbol,offset,limit)}
+    except Exception:
+        logging.exception("Unable to read saved V8.5 opportunity radar")
+        return {"status":"UNAVAILABLE","message":"Saved radar unavailable. Check GitHub scan logs."}
+
 @app.get('/api/v75/scan')
 def v75_scan(offset: int = 0, limit: int = 20):
     if offset < 0 or not 1 <= limit <= 30:

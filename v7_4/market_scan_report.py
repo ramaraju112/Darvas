@@ -13,6 +13,8 @@ import tempfile
 import numpy as np
 import pandas as pd
 from engines.v75 import VERSION, classic, recovery
+from opportunity_radar import VERSION as RADAR_VERSION, market_metrics, shortlisted, combine, radar_ready
+import sec_research
 from market_snapshot import market_stats, latest_completed_session, freshness_status, utc_now
 
 REPORT_KEY = "reports/v83/v75-market-scan.json.gz"
@@ -99,7 +101,7 @@ def build_report(path, snapshot_etag, expected):
                     if (numeric[:,1] < numeric[:,2]).any():
                         raise ValueError("High below low")
                     item.update(status="SHADOW_RESEARCH_ONLY",price=round(float(d.iloc[-1]["close"]),3),
-                                classic=classic(d),recovery=recovery(d))
+                                classic=classic(d),recovery=recovery(d),radar_metrics=market_metrics(numeric))
                     # Reject non-finite output before report publication.
                     json.dumps(item,allow_nan=False)
             except Exception as exc:
@@ -138,6 +140,8 @@ def summarize(report):
         "recovery":groups("recovery",("RECOVERY_WATCH","RECOVERY_EMERGING","STABILIZING","DECLINE_MONITOR"))
     }
     return {"session":report["session"],"generated_utc":report["generated_utc"],"total":report["total"],
+            "radar_context":report.get("radar_context"),
+            "radar_counts":dict(Counter(r["radar"]["tier"] for r in rows)) if radar_ready(report) else None,
             "strategy_groups":strategy_groups,"strategy_display_limit":20,
             "successful":len(good),"market_coverage_pct":report["market_coverage_pct"],
             "classic_count":len(classic_rows),"recovery_count":len(recovery_rows),"decline_count":len(decline),
@@ -145,6 +149,28 @@ def summarize(report):
             "display_limit":TOP_LIMIT,"classic":ranked(classic_rows,"classic","score"),
             "recovery":ranked(recovery_rows,"recovery","score"),"declines":ranked(decline,"recovery","prior_decline_pct"),
             "problems":problems[:TOP_LIMIT]}
+
+def attach_radar(report):
+    symbols=shortlisted(report["results"])
+    try:
+        evidence, context=sec_research.enrich(symbols)
+    except Exception:
+        # SEC failures never prevent publication of the unchanged technical scan.
+        evidence={}
+        context={"sec_status":"SOURCE_UNAVAILABLE","sec_configured":sec_research.configured(),
+                 "sec_attempted":0,"shortlist_count":len(symbols)}
+    for row in report["results"]:
+        ev=evidence.get(row["symbol"])
+        if ev is None and row["symbol"] in symbols:
+            ev={"status":context["sec_status"],"flags":[],"filings":[]}
+        row["radar"]=combine(row,ev)
+    context["sec_available"]=len(evidence)
+    context["sec_screened"]=sum(e.get("status")=="SCREENED" for e in evidence.values())
+    report["radar_context"]=context
+    report["radar_version"]=RADAR_VERSION
+    if not radar_ready(report):
+        raise ValueError("Radar report incomplete")
+    return report
 
 def run(client, namespace, bucket, expected):
     if not expected:
@@ -155,8 +181,10 @@ def run(client, namespace, bucket, expected):
     if not etag or size<=0:
         raise ValueError("Production snapshot identity invalid")
     existing, report_etag=read_saved(client,namespace,bucket)
-    if report_matches(existing,etag,expected):
-        print("Saved scan already matches latest production snapshot",flush=True)
+    if (report_matches(existing,etag,expected) and radar_ready(existing)
+        and existing["radar_context"].get("sec_configured")==sec_research.configured()
+        and existing["radar_context"].get("sec_status")!="SOURCE_UNAVAILABLE"):
+        print("Saved scan and radar already match latest production snapshot",flush=True)
         return "UP_TO_DATE", summarize(existing)
     with tempfile.TemporaryDirectory() as folder:
         path=Path(folder)/"production.db"
@@ -175,6 +203,7 @@ def run(client, namespace, bucket, expected):
             print(f"Waiting for production session {expected}; available {newest}",flush=True)
             return "WAITING_FOR_CURRENT_SNAPSHOT", None
         report=build_report(path,etag,expected)
+    attach_radar(report)
     payload=gzip.compress(json.dumps(report,allow_nan=False,separators=(",",":")).encode(),compresslevel=5)
     if len(payload)>MAX_COMPRESSED:
         raise ValueError("Report exceeds bounded storage size")
@@ -185,7 +214,7 @@ def run(client, namespace, bucket, expected):
     saved=client.put_object(namespace,bucket,REPORT_KEY,payload,
                             content_length=len(payload),content_type="application/gzip",**condition)
     confirmed, confirmed_etag=read_saved(client,namespace,bucket)
-    if confirmed_etag!=saved.headers["etag"] or not report_matches(confirmed,etag,expected):
+    if confirmed_etag!=saved.headers["etag"] or not report_matches(confirmed,etag,expected) or not radar_ready(confirmed):
         raise RuntimeError("Saved report verification failed")
     print(f"Published verified research report ({len(payload):,} bytes)",flush=True)
     return "PUBLISHED", summarize(report)
@@ -203,6 +232,12 @@ def main():
         lines += [f"- Session: {report['session']}",f"- Attempted: {report['total']}",f"- Successfully evaluated: {report['successful']}",
                   f"- Classic qualifying: {report['classic_count']}",f"- Recovery emerging/stabilizing: {report['recovery_count']}",
                   f"- Incomplete, stale or errors: {report['problem_count']}"]
+        if report.get("radar_context"):
+            lines += ["\n# V8.5 Opportunity Radar",
+                      f"- SEC screening: {report['radar_context']['sec_status']}",
+                      f"- SEC shortlisted: {report['radar_context']['shortlist_count']}",
+                      f"- SEC screened: {report['radar_context']['sec_screened']}",
+                      *[f"- {key}: {count}" for key,count in sorted(report['radar_counts'].items())]]
     print("\n".join(lines))
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f: f.write("\n".join(lines)+"\n")
