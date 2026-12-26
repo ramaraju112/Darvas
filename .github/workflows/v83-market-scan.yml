@@ -20,6 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      SEC_RESEARCH_CONTACT: ${{ secrets.SEC_RESEARCH_CONTACT }}
       OCI_REGION: ${{ secrets.OCI_REGION }}
       OCI_BUCKET_NAME: ${{ secrets.OCI_BUCKET_NAME }}
       OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
@@ -37,5 +38,5 @@ jobs:
           python-version: '3.12'
       - name: Install scanner dependencies
         run: pip install oci==2.193.0 pandas==3.1.1 pandas-market-calendars==5.7.0
-      - name: Evaluate and publish rolling research report
+      - name: Evaluate and publish rolling research and opportunity radar
         run: python v7_4/market_scan_report.py
