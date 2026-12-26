@@ -1,0 +1,41 @@
+name: V8.3 Automatic Market Research Scan
+
+on:
+  workflow_run:
+    workflows: ["V8.2 Automatic Daily Sync"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v83-market-research-scan
+  cancel-in-progress: false
+
+jobs:
+  research-scan:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_BUCKET_NAME: ${{ secrets.OCI_BUCKET_NAME }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install scanner dependencies
+        run: pip install oci==2.193.0 pandas==3.1.1 pandas-market-calendars==5.7.0
+      - name: Evaluate and publish rolling research report
+        run: python v7_4/market_scan_report.py
