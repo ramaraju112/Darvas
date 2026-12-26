@@ -198,6 +198,7 @@ def signal(symbol):
 
 # V7.5 shadow research API. Stale data is blocked from provisional watches.
 from engines.v75 import classic as v75_classic, recovery as v75_recovery, VERSION as V75_ENGINE_VERSION
+from market_scan_report import read_saved as read_v75_report, report_matches, summarize as summarize_v75_report
 
 @app.get('/api/v75/shadow/{symbol}')
 def v75_shadow(symbol: str):
@@ -213,7 +214,7 @@ def v75_shadow(symbol: str):
     if freshness_status(day,expected)!='CURRENT':
         return block_stale_signal({'symbol':symbol,'version':V75_ENGINE_VERSION,
             'date':day,'bars':len(df),'classic':{},'recovery':{}},expected)
-    d = indicators(df)
+    d = df
     return {'symbol': symbol, 'version': V75_ENGINE_VERSION,
             'status': 'SHADOW_RESEARCH_ONLY', 'date': str(d.iloc[-1]['day']),
             'bars': len(d), 'classic': v75_classic(d),
@@ -558,6 +559,29 @@ def scan():
     return {'scanned':len(results),'darvas':darvas,'recovery':recovery,'recovery_discovery':discovery,
             'all':results[:250],'total_results':len(results),'disclaimer':'Cached independent provisional screens. Data quality, universe completeness and confirmed Darvas pivots are not validated.'}
 # V7.5 read-only paginated research scan. Does not mutate bars, caches or Oracle snapshots.
+@app.get('/api/v75/saved-scan')
+def v75_saved_scan():
+    """Serve only saved research results matching this process's current market snapshot."""
+    expected=latest_completed_session()
+    loaded=SNAPSHOT_STATE['stats'] or {}
+    if (not expected or not SNAPSHOT_STATE['etag']
+        or loaded.get('latest_session')!=expected
+        or loaded.get('snapshot_coverage_pct',0)<99):
+        return {'status':'DATA_STALE','expected_session':expected,
+                'loaded_session':loaded.get('latest_session'),
+                'message':'Waiting for a current validated market snapshot. No saved signals shown.'}
+    try:
+        report,_=read_v75_report(oracle_client(),os.environ['OCI_NAMESPACE'].strip(),
+                                os.environ['OCI_BUCKET_NAME'].strip())
+        if not report_matches(report,SNAPSHOT_STATE['etag'],expected):
+            return {'status':'WAITING_FOR_SCAN','expected_session':expected,
+                    'message':'Waiting for the automatic GitHub research scan of this exact snapshot.'}
+        return {'status':'READY','report':summarize_v75_report(report)}
+    except Exception:
+        logging.exception('Unable to read saved V7.5 research report')
+        return {'status':'UNAVAILABLE','message':'Saved research report unavailable. Check GitHub scan logs.'}
+
+
 @app.get('/api/v75/scan')
 def v75_scan(offset: int = 0, limit: int = 20):
     if offset < 0 or not 1 <= limit <= 30:
@@ -588,7 +612,7 @@ def v75_scan(offset: int = 0, limit: int = 20):
                 output.append(block_stale_signal({'symbol':symbol,'bars':len(df),
                     'date':day,'classic':{},'recovery':{}},expected))
                 continue
-            d=indicators(df)
+            d=df
             latest=d.iloc[-1]
             output.append({'symbol':symbol,'bars':len(d),'status':'SHADOW_RESEARCH_ONLY',
                            'freshness_status':'CURRENT','expected_session':expected,
