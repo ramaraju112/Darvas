@@ -31,7 +31,7 @@ concurrency:
 jobs:
   daily-sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 360
 
     env:
       GH_TOKEN: ${{ github.token }}
@@ -222,9 +222,9 @@ jobs:
               print("Production already meets freshness target")
 
           if proceed and production_mode and projected > limit:
-              raise RuntimeError(
-                  "Storage safety limit reached. "
-                  "Review backup retention before merging."
+              print(
+                  "Projected storage exceeds the safety limit. "
+                  "Automatic backup retention will run before import."
               )
 
           with open(
@@ -246,11 +246,13 @@ jobs:
                   f"- Fresh stocks: {fresh}\n"
                   f"- Current coverage: {coverage:.4f}%\n"
                   f"- Visible bucket usage: {used/1024**3:.3f} GiB\n"
+                  f"- Projected usage: {projected/1024**3:.3f} GiB\n"
+                  "- Storage limit: 8 GiB\n"
               )
 
           PY
 
-      - name: Execute full-market import and merge
+      - name: Automatically maintain storage, import and merge
         if: |
           steps.calendar.outputs.proceed == 'true' &&
           steps.preflight.outputs.proceed == 'true'
@@ -260,6 +262,7 @@ jobs:
           import json
           import time
           import subprocess
+          import oci
 
           repo = os.environ["REPOSITORY"]
 
@@ -372,12 +375,6 @@ jobs:
                   "Check child workflow before retrying."
               )
 
-          import_id = execute(
-              "v82-full-market-import.yml",
-              {},
-              300
-          )
-
           mode = (
               "MERGE"
               if (
@@ -386,6 +383,92 @@ jobs:
               )
               else "PREVIEW"
           )
+
+          # Reuse the existing guarded retention workflow. It shares the
+          # import/merge concurrency group, retains the newest three backups,
+          # verifies their identity and deletes only explicitly allowed keys.
+          # Never delete in PREVIEW or when the freshness preflight skips.
+          retention_id = None
+
+          def summary(line):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write(line + "\n")
+
+          if mode == "MERGE":
+              config = {
+                  "region": os.environ["OCI_REGION"].strip(),
+                  "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+                  "user": os.environ["OCI_USER_OCID"].strip(),
+                  "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+                  "key_content": os.environ["OCI_PRIVATE_KEY"].strip().replace("\\n", "\n")
+              }
+              oci.config.validate_config(config)
+              client = oci.object_storage.ObjectStorageClient(
+                  config, timeout=(30, 300)
+              )
+              ns = os.environ["OCI_NAMESPACE"].strip()
+              bucket = os.environ["OCI_BUCKET_NAME"].strip()
+              limit = 8 * 1024**3
+
+              def projected_storage(phase):
+                  objects = oci.pagination.list_call_get_all_results(
+                      client.list_objects,
+                      ns,
+                      bucket,
+                      fields="name,size"
+                  ).data.objects
+                  used = sum(obj.size or 0 for obj in objects)
+                  head = client.head_object(ns, bucket, "snapshots/darvas.db")
+                  db_size = int(head.headers["content-length"])
+                  if db_size <= 0:
+                      raise RuntimeError("Production database is empty")
+                  projected = used + 2 * db_size
+                  message = (
+                      f"{phase}: visible usage {used/1024**3:.3f} GiB; "
+                      f"projected conservative usage {projected/1024**3:.3f} GiB; "
+                      "limit 8 GiB"
+                  )
+                  print(message, flush=True)
+                  summary("- " + message)
+                  return projected
+
+              def enforce_storage(phase):
+                  global retention_id
+                  if projected_storage(phase) <= limit:
+                      return
+                  if retention_id is None:
+                      print("Storage limit reached; starting automatic backup retention.", flush=True)
+                      summary("- Automatic backup retention requested (CLEANUP).")
+                      retention_id = execute(
+                          "v82-backup-retention.yml",
+                          {"mode": "CLEANUP"},
+                          20
+                      )
+                      summary(f"- Automatic retention run: {retention_id}")
+                  # Once per sync is sufficient: a successful retention run
+                  # already removed all eligible older backups. Do not loop
+                  # or bypass the guard if protected storage is too large.
+                  if projected_storage(phase + " after retention") > limit:
+                      raise RuntimeError(
+                          "Storage safety limit still exceeded after automatic "
+                          "retention. Protected storage needs review; merge blocked."
+                      )
+
+              summary("\n# Automatic storage protection")
+              enforce_storage("Before import")
+
+          import_id = execute(
+              "v82-full-market-import.yml",
+              {},
+              300
+          )
+
+          if mode == "MERGE":
+              # Staging files can increase storage while the import runs.
+              # Recheck before authorizing a production merge.
+              enforce_storage("Before merge")
+          else:
+              summary("- PREVIEW: automatic backup deletion not permitted.")
 
           merge_id = execute(
               "v82-production-merge.yml",
@@ -406,6 +489,7 @@ jobs:
                   f"- Import run: {import_id}\n"
                   f"- Merge run: {merge_id}\n"
                   f"- Mode: {mode}\n"
+                  f"- Automatic retention run: {retention_id or 'Not needed / not permitted'}\n"
                   "- Result: Child workflows succeeded; production freshness not yet verified\n"
               )
 
