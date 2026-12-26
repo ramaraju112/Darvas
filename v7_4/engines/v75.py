@@ -18,11 +18,13 @@ def classic(df):
     tops=[i for i in range(3,n-3) if h[i]>max(h[i-3:i]) and max(h[i+1:i+4])<=h[i]]
     boxes=[]
     for t in tops:
+        # Every eligible box must start within the latest 40 sessions.
+        # Reject older tops before enumerating bottom pivots; exact same rule.
+        age=n-t
+        if age<6 or age>40: continue
         # Bottom pivot must occur after top; also requires three later completed sessions.
         bottoms=[j for j in range(t+1,n-3) if l[j]<=min(l[max(t,j-3):j],default=float('inf')) and min(l[j+1:j+4])>=l[j]]
         for b in bottoms:
-            age=n-t
-            if age<6 or age>40: continue
             top=float(h[t]); bottom=float(l[b]); depth=(top-bottom)/top if top>0 else 1
             if not (0<=depth<=.18): continue
             # Before latest breakout, no intervening closing invalidation below bottom.
