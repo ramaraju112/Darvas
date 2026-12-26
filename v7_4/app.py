@@ -26,20 +26,34 @@ DB=DATA/'darvas.db'
 DEFAULT=['ORCL','ACN','INTC','NKE','SEZL','MSFT','NVDA','PLTR','AMD','META','AMZN','AVGO','SPY','QQQ']
 LOCK=threading.Lock()
 REQUEST_DRAIN=RequestDrain()
+STARTUP_STATE={'phase':'NOT_STARTED','attempt':0}
+STARTUP_TASK=None
+STARTUP_LOG=logging.getLogger("uvicorn.error")
 
 @asynccontextmanager
 async def app_lifespan(_: FastAPI):
-    await start_snapshot_refresh()
+    global STARTUP_TASK
+    # Bind the web server promptly. Never make a 1 GB download or a full
+    # SQLite validation a prerequisite for Uvicorn opening its listening port.
+    STARTUP_STATE.update(phase='STARTING',attempt=0)
+    STARTUP_TASK=asyncio.create_task(initialize_until_ready())
     try:
         yield
     finally:
+        if STARTUP_TASK is not None and not STARTUP_TASK.done():
+            STARTUP_TASK.cancel()
+            try:
+                await STARTUP_TASK
+            except asyncio.CancelledError:
+                pass
         await stop_snapshot_refresh()
+        STARTUP_STATE['phase']='STOPPED'
 
 app=FastAPI(title='Darvas V7.4 — Browser MVP',version='0.1.0',lifespan=app_lifespan)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 
 from fastapi import Request
-from fastapi.responses import Response
+from fastapi.responses import Response, HTMLResponse, JSONResponse
 import base64
 @app.middleware('http')
 async def require_auth(request: Request, call_next):
@@ -52,6 +66,27 @@ async def require_auth(request: Request, call_next):
     expected = 'Basic '+base64.b64encode((user+':'+password).encode()).decode()
     if not secrets.compare_digest(request.headers.get('authorization','').encode(), expected.encode()):
         return Response('Authentication required', status_code=401, headers={'WWW-Authenticate':'Basic realm="Darvas"'})
+    # Fail closed during startup. Even authenticated writes and cached
+    # scanner results are unavailable until both market and personal restore
+    # and database validation have completed. Liveness is not data readiness.
+    phase=STARTUP_STATE['phase']
+    if phase!='READY':
+        message=('Restoring and validating the market database from Oracle. '
+                 'The page will retry automatically. No trading or personal-state changes are available yet.')
+        if phase=='RETRYING':
+            message=('Oracle restore or validation did not complete. The application is retrying automatically. '
+                     'Check private Render logs if this persists.')
+        headers={'Retry-After':'15','Cache-Control':'no-store'}
+        if request.url.path=='/' and request.method in ('GET','HEAD'):
+            body=('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+                  '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                  '<meta http-equiv="refresh" content="15"><title>Darvas — Starting</title>'
+                  '<style>body{font:17px system-ui,sans-serif;background:#0b1220;color:#e6edf7;'
+                  'max-width:720px;margin:10vh auto;padding:32px}h1{font-size:28px}p{line-height:1.6}a{color:#93c5fd}</style>'
+                  '</head><body><h1>Darvas is starting</h1><p>'+message+'</p>'
+                  '<p><a href="/">Try again now</a></p></body></html>')
+            return HTMLResponse(body,status_code=503,headers=headers)
+        return JSONResponse({'detail':message,'startup_state':phase},status_code=503,headers=headers)
     # Drain database-consuming requests before atomically replacing SQLite.
     if request.url.path.startswith('/api/'):
         async with REQUEST_DRAIN.request():
@@ -61,7 +96,7 @@ async def require_auth(request: Request, call_next):
 
 @app.api_route('/health',methods=['GET','HEAD'])
 def health():
-    return {'status':'ok'}
+    return {'status':'ok','database_ready':STARTUP_STATE['phase']=='READY','startup_state':STARTUP_STATE['phase']}
 
 
 def conn():
@@ -830,9 +865,20 @@ def oracle_restore_database():
     with tempfile.NamedTemporaryFile(dir=DATA, suffix='.db', delete=False) as temp:
         temporary_path = Path(temp.name)
     try:
+        downloaded=0
+        next_log=128*1024**2
+        STARTUP_LOG.info("Downloading Oracle market snapshot")
         with temporary_path.open('wb') as output:
             for chunk in result.data.raw.stream(1024 * 1024, decode_content=False):
                 output.write(chunk)
+                downloaded+=len(chunk)
+                if downloaded>=next_log:
+                    STARTUP_LOG.info("Oracle snapshot download: %.0f MiB",downloaded/1024**2)
+                    next_log=downloaded+128*1024**2
+        declared=result.headers.get('content-length')
+        if downloaded<=0 or (declared is not None and downloaded!=int(declared)):
+            raise RuntimeError('Oracle snapshot download incomplete')
+        STARTUP_LOG.info("Oracle snapshot download complete: %.1f MiB; validating SQLite",downloaded/1024**2)
         with closing(sqlite3.connect(temporary_path)) as check:
             integrity = check.execute('PRAGMA integrity_check').fetchone()[0]
             if integrity != 'ok':
@@ -849,24 +895,53 @@ def oracle_restore_database():
     finally:
         temporary_path.unlink(missing_ok=True)
 
-# Restore before the first local DB is created. Fail closed if a remote snapshot
-# exists but cannot be fetched, to avoid overwriting it with an empty database.
-try:
+# Keep initialization outside module import and the blocking ASGI startup
+# phase. The web port and liveness endpoint are available first; all private
+# application routes remain gated until this thread finishes successfully.
+def initialize_market_database():
+    global PERSONAL_ETAG
+    PERSONAL_ETAG=None
+    STORAGE_STATE.update(restore='restoring')
+    SNAPSHOT_STATE.update(etag=None,stats=None,refresh_status='STARTING',
+                          last_checked_utc=None,last_loaded_utc=None,refresh_error=None)
     oracle_restore_database()
-except Exception:
-    import logging
-    logging.exception('Oracle restore failed; refusing to start to protect saved history')
-    raise
-init()
-restore_personal_state()
-# Imported market bars may be newer than the old V7.4 signal cache.
-with closing(conn()) as c:
-    c.execute("DELETE FROM screen_cache WHERE COALESCE(json_extract(payload,'$.date'),'') != COALESCE((SELECT MAX(day) FROM bars WHERE bars.symbol=screen_cache.symbol),'')")
-    c.commit()
+    STARTUP_LOG.info("Preparing local schema and restoring personal state")
+    init()
+    restore_personal_state()
+    # Imported market bars may be newer than the old V7.4 signal cache.
+    with closing(conn()) as c:
+        c.execute("DELETE FROM screen_cache WHERE COALESCE(json_extract(payload,'$.date'),'') != COALESCE((SELECT MAX(day) FROM bars WHERE bars.symbol=screen_cache.symbol),'')")
+        c.commit()
+    SNAPSHOT_STATE.update(stats=market_stats(DB,check=False),refresh_status='READY')
 
-# Startup restores the Oracle snapshot and personal state as before. Record the
-# actual local snapshot identity, then check for changes only while Render is awake.
-SNAPSHOT_STATE.update(stats=market_stats(DB,check=False),refresh_status='READY')
+
+async def initialize_until_ready():
+    delay=15
+    while True:
+        STARTUP_STATE.update(phase='RESTORING',attempt=STARTUP_STATE['attempt']+1)
+        STARTUP_LOG.info("Starting protected Oracle database restore (attempt %s)",STARTUP_STATE['attempt'])
+        worker=asyncio.create_task(asyncio.to_thread(initialize_market_database))
+        try:
+            # Do not overlap restore attempts or release the gate mid-write.
+            await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            try:
+                await worker
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            STORAGE_STATE['restore']='failed'
+            SNAPSHOT_STATE.update(refresh_status='STARTUP_RETRY',refresh_error=type(exc).__name__)
+            STARTUP_STATE['phase']='RETRYING'
+            STARTUP_LOG.exception("Oracle initialization failed; private routes remain blocked; retrying in %s seconds",delay)
+            await asyncio.sleep(delay)
+            delay=min(delay*2,300)
+        else:
+            await start_snapshot_refresh()
+            STARTUP_STATE['phase']='READY'
+            STARTUP_LOG.info("Darvas database ready; private routes enabled")
+            return
 
 
 def _stage_new_snapshot():
