@@ -6,6 +6,9 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+  schedule:
+    # Retry/latest filings even when the price snapshot did not change.
+    - cron: "40 15 * * 1-6"
 
 permissions:
   contents: read
@@ -18,7 +21,7 @@ jobs:
   research-scan:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       SEC_RESEARCH_CONTACT: ${{ secrets.SEC_RESEARCH_CONTACT }}
       OCI_REGION: ${{ secrets.OCI_REGION }}
