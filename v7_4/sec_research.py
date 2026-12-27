@@ -1,13 +1,17 @@
 """Bounded free SEC public-data screening, not comprehensive fundamental research.
 Only called from GitHub background job; never sends portfolio or user data.
 """
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 from html.parser import HTMLParser
 import json
 import math
 import os
 import re
 import time
+import shutil
+import tempfile
+import zipfile
+from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
@@ -31,6 +35,9 @@ TAGS={
     "net_income":("NetIncomeLoss","ProfitLoss","ProfitLossAttributableToOwnersOfParent"),
     "revenue":("RevenueFromContractWithCustomerExcludingAssessedTax","Revenues","SalesRevenueNet","Revenue"),
     "operating_cash_flow":("NetCashProvidedByUsedInOperatingActivities","CashFlowsFromUsedInOperatingActivities"),
+    "capex":("PaymentsToAcquirePropertyPlantAndEquipment","PurchaseOfPropertyPlantAndEquipment"),
+    "shares":("CommonStockSharesOutstanding","EntityCommonStockSharesOutstanding","NumberOfSharesOutstanding"),
+
 }
 # Restricted cash is deliberately not treated as available to support green priority.
 TAGS["cash"]=TAGS["cash"][:2]
@@ -113,8 +120,8 @@ def facts_for(data, name, periodic, today, start=None, end=None, prior=False):
     if not iso(end): return None
     for tag in TAGS[name]:
         candidates=[]
-        for taxonomy in ("us-gaap","ifrs-full"):
-            series=root.get(taxonomy,{}).get(tag,{}).get("units",{}).get("USD",[])
+        for taxonomy in ("us-gaap","ifrs-full","dei"):
+            series=root.get(taxonomy,{}).get(tag,{}).get("units",{}).get("shares" if name=="shares" else "USD",[])
             for x in series:
                 if x.get("accn")!=periodic["accession"] or x.get("end")!=end or x.get("form") not in PERIODIC:
                     continue
@@ -122,7 +129,7 @@ def facts_for(data, name, periodic, today, start=None, end=None, prior=False):
                 if not filed or filed>today: continue
                 value=x.get("val")
                 if not isinstance(value,(int,float)) or isinstance(value,bool) or not math.isfinite(value): continue
-                flow=name in ("net_income","revenue","operating_cash_flow")
+                flow=name in ("net_income","revenue","operating_cash_flow","capex")
                 a=iso(x.get("start"))
                 if flow:
                     if not a: continue
@@ -144,6 +151,12 @@ def analyze_facts(data, periodic, today):
         metrics[name]=facts_for(data,name,periodic,today)
     ocf=facts_for(data,"operating_cash_flow",periodic,today)
     metrics["operating_cash_flow"]=ocf
+    metrics["shares"]=facts_for(data,"shares",periodic,today)
+    metrics["capex"]=facts_for(data,"capex",periodic,today,start=ocf["start"]) if ocf else None
+    metrics["free_cash_flow"]=None
+    if ocf and metrics["capex"] and metrics["capex"]["value"]>=0:
+        metrics["free_cash_flow"]={"value":ocf["value"]-metrics["capex"]["value"],
+                                   "start":ocf["start"],"end":ocf["end"],"tag":"derived:OCF-capex"}
     for name in ("net_income","revenue"):
         metrics[name]=facts_for(data,name,periodic,today,start=ocf["start"]) if ocf else None
     vals={k:(v["value"] if v else None) for k,v in metrics.items()}
@@ -202,76 +215,284 @@ def filing_warnings(text):
         flags.append("Filing mentions potentially material financing/listing risk; review context.")
     return flags
 
-def screen(client,cik,today):
-    docs=client.fetch(f"https://data.sec.gov/submissions/CIK{cik:010d}.json")
+FACTS_VERSION="v86-facts-1"
+SUBMISSIONS_ZIP="https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip"
+FACTS_ZIP="https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
+ARCHIVE_LIMIT=8*1024**3
+MEMBER_LIMIT=64*1024**2
+# Bound temp disk and wall time, never upload raw SEC archives.
+BULK_BUDGET=55*60
+
+def comparable_change(data,name,periodic,today,current):
+    if not current: return None
+    end=iso(current["end"])
+    start=iso(current.get("start"))
+    if not end: return None
+    for days in sorted(range(358,373),key=lambda x:abs(x-365)):
+        prior_end=end-timedelta(days=days)
+        old=facts_for(data,name,periodic,today,end=prior_end.isoformat())
+        if not old or old["value"]<=0: continue
+        old_start=iso(old.get("start"))
+        if start and (not old_start or abs((end-start).days-(prior_end-old_start).days)>7): continue
+        return round((current["value"]/old["value"]-1)*100,2)
+    return None
+
+def financial_checks(metrics,growth,share_change):
+    """Checklist, not a validated quality/return forecast. NA is not a zero."""
+    def val(name):
+        return (metrics.get(name) or {}).get("value")
+    def gt(name):
+        v=val(name); return v>0 if v is not None else None
+    def compare(a,b):
+        x,y=val(a),val(b);return x>=y if x is not None and y is not None else None
+    checks={"positive_revenue":gt("revenue"),"positive_earnings":gt("net_income"),
+            "positive_operating_cash_flow":gt("operating_cash_flow"),
+            "positive_free_cash_flow":gt("free_cash_flow"),
+            "positive_cash":gt("cash"),"positive_equity":gt("equity"),
+            "assets_cover_liabilities":compare("assets","liabilities"),
+            "nonnegative_working_capital":compare("current_assets","current_liabilities"),
+            "revenue_not_declining":growth>=0 if growth is not None else None,
+            "no_year_over_year_share_increase":share_change<=0 if share_change is not None else None}
+    available=sum(v is not None for v in checks.values())
+    passed=sum(v is True for v in checks.values())
+    return {"financial_checks":checks,"financial_score":round(100*passed/available,1) if available else None,
+            "financial_check_count":available,"financial_checks_total":len(checks)}
+
+def metadata(docs,cik,today):
+    if str(docs.get("cik",cik)).lstrip("0")!=str(cik): raise ValueError("SEC submissions CIK mismatch")
     filings=filing_list(docs,cik,today)
-    periodic=next((x for x in filings if x["form"] in PERIODIC and iso(x["report_date"])),None)
-    evidence={"status":"INCOMPLETE","cik":cik,"company":str(docs.get("name",""))[:160],
-              "filings":filings[:5],"flags":[],"critical":False,"positive_screen":False,
-              "sec_url":f"https://www.sec.gov/edgar/browse/?CIK={cik}","checked_date":today.isoformat()}
-    if not periodic:
-        return evidence
-    evidence["periodic"]=periodic
-    facts=client.fetch(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json")
-    metrics,flags,critical,positive,complete,growth=analyze_facts(facts,periodic,today)
-    evidence.update(metrics=metrics,flags=flags,critical=critical,revenue_growth_pct=growth)
-    age=(today-iso(periodic["report_date"])).days
-    evidence["financial_age_days"]=age
-    # Only the latest periodic filing and latest recent current report are text screened.
+    periodic=max((x for x in filings if x["form"] in PERIODIC and iso(x["report_date"]) and iso(x["report_date"])<=today),
+                 key=lambda x:(x["report_date"],x["filed"],x["accession"]),default=None)
     current=next((x for x in filings if x["form"] in CURRENT and (today-iso(x["filed"])).days<=45),None)
-    checked=[]
-    for filing in [periodic]+([current] if current else []):
-        if not filing.get("document"): continue
-        try:
-            warnings=filing_warnings(client.fetch(filing["document"],as_json=False))
-            evidence["flags"]+=warnings
-            checked.append(filing["accession"])
-        except (BudgetExceeded,SourceDenied):
-            # Preserve already retrieved facts and fail closed; caller stops or budgets next request.
-            break
-        except Exception:
-            continue
-    evidence["text_screened_accessions"]=checked
-    evidence["flags"]=list(dict.fromkeys(evidence["flags"]))
-    evidence["status"]="SCREENED" if complete and 0<=age<=180 and len(checked)==(2 if current else 1) else "INCOMPLETE"
-    # Green requires a positive structured screen AND fresh evidence AND no wording flags.
-    evidence["positive_screen"]=bool(evidence["status"]=="SCREENED" and positive and not evidence["flags"])
+    return {"status":"INCOMPLETE","cik":cik,"company":str(docs.get("name",""))[:160],
+            "filings":filings[:5],"flags":[],"critical":False,"positive_screen":False,
+            "periodic":periodic,"recent_current":current,"sec_url":f"https://www.sec.gov/edgar/browse/?CIK={cik}",
+            "checked_date":today.isoformat(),"filing_text_status":"NOT_REVIEWED"}
+
+def apply_facts(evidence,facts,today):
+    periodic=evidence.get("periodic")
+    if not periodic:return evidence
+    if str(facts.get("cik",evidence["cik"])).lstrip("0")!=str(evidence["cik"]):
+        raise ValueError("SEC companyfacts CIK mismatch")
+    metrics,flags,critical,positive,complete,growth=analyze_facts(facts,periodic,today)
+    share_change=comparable_change(facts,"shares",periodic,today,metrics["shares"])
+    if share_change is not None and share_change>=20:
+        flags.append("Reported shares increased at least 20% year over year; verify issuance, dilution or splits.")
+        positive=False
+    age=(today-iso(periodic["report_date"])).days
+    evidence.update(metrics=metrics,flags=flags,critical=critical,revenue_growth_pct=growth,
+                    earnings_growth_pct=comparable_change(facts,"net_income",periodic,today,metrics["net_income"]),
+                    ocf_growth_pct=comparable_change(facts,"operating_cash_flow",periodic,today,metrics["operating_cash_flow"]),
+                    share_change_pct=share_change,financial_age_days=age,
+                    facts_version=FACTS_VERSION,facts_checked_date=today.isoformat(),structured_complete=complete,
+                    structured_positive=positive,structured_flags=list(flags))
+    evidence.update(financial_checks(metrics,growth,share_change))
+    evidence["status"]="FINANCIAL_SCREENED" if complete and 0<=age<=180 else "INCOMPLETE"
+    evidence["positive_screen"]=bool(evidence["status"]=="FINANCIAL_SCREENED" and positive)
     return evidence
 
-def enrich(symbols):
+def screen(client,cik,today):
+    docs=client.fetch(f"https://data.sec.gov/submissions/CIK{cik:010d}.json")
+    evidence=metadata(docs,cik,today)
+    periodic=evidence["periodic"]
+    if not periodic:return evidence
+    facts=client.fetch(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json")
+    apply_facts(evidence,facts,today)
+    filings=filing_list(docs,cik,today)
+    current=next((x for x in filings if x["form"] in CURRENT and (today-iso(x["filed"])).days<=45),None)
+    checked=[]
+    warnings_by_accession={}
+    for filing in [periodic]+([current] if current else []):
+        if not filing.get("document"):continue
+        try:
+            warnings=filing_warnings(client.fetch(filing["document"],as_json=False))
+            warnings_by_accession[filing["accession"]]=warnings
+            evidence["flags"]+=warnings
+            checked.append(filing["accession"])
+        except (BudgetExceeded,SourceDenied):break
+        except Exception:continue
+    evidence["text_screened_accessions"]=checked
+    evidence["text_warnings"]=warnings_by_accession
+    evidence["flags"]=list(dict.fromkeys(evidence["flags"]))
+    full=len(checked)==(2 if current else 1)
+    evidence["filing_text_status"]="REVIEWED" if full else "PARTIAL"
+    if evidence["status"]=="FINANCIAL_SCREENED" and full:
+        evidence["status"]="SCREENED"
+    evidence["positive_screen"]=bool(evidence["positive_screen"] and not evidence["flags"])
+    return evidence
+
+def download_archive(client,url,path,deadline):
+    if time.monotonic()>=deadline:raise BudgetExceeded()
+    req=Request(url,headers={"User-Agent":client.ua,"Accept-Encoding":"identity"})
+    # Use the same single-client pacing and stop on access denials.
+    time.sleep(max(0,REQUEST_GAP-(time.monotonic()-client.last)))
+    client.last=time.monotonic()
+    try:
+        with urlopen(req,timeout=30) as source, path.open("wb") as out:
+            length=source.headers.get("Content-Length")
+            length=int(length) if length is not None else None
+            space=shutil.disk_usage(path.parent).free-1024**3
+            cap=min(ARCHIVE_LIMIT,space)
+            if cap<=0 or (length is not None and not 0<length<=cap):
+                raise ValueError("SEC archive exceeds temporary disk budget")
+            size=0
+            while True:
+                if time.monotonic()>=deadline:raise BudgetExceeded()
+                block=source.read(1024*1024)
+                if not block:break
+                size+=len(block)
+                if size>cap:raise ValueError("SEC archive exceeded bounded size")
+                out.write(block)
+            if not size or (length is not None and size!=length):raise ValueError("Incomplete SEC archive")
+    except HTTPError as exc:
+        if exc.code in (403,429): client.denied=True;raise SourceDenied() from exc
+        raise
+
+def archive_members(path,ciks,deadline):
+    """Read only requested issuers, without extracting any files or trusting archive paths."""
+    with zipfile.ZipFile(path) as archive:
+        index={}
+        for info in archive.infolist():
+            m=re.fullmatch(r"CIK(\d{10})\.json",Path(info.filename).name)
+            if not m:continue
+            cik=int(m.group(1))
+            if cik not in ciks:continue
+            if cik in index:raise ValueError("Duplicate SEC archive issuer")
+            index[cik]=info
+        for cik in sorted(ciks):
+            if time.monotonic()>=deadline:raise BudgetExceeded()
+            info=index.get(cik)
+            if not info or not 0<info.file_size<=MEMBER_LIMIT:
+                yield cik,None;continue
+            try:
+                with archive.open(info) as f:
+                    raw=f.read(MEMBER_LIMIT+1)
+                if len(raw)!=info.file_size:raise ValueError("SEC member truncated")
+                data=json.loads(raw)
+                yield cik,data if isinstance(data,dict) else None
+            except (ValueError,RuntimeError,zipfile.BadZipFile,OSError):
+                yield cik,None
+
+def reuse_facts(ev,old,today):
+    """Reuse only full, same-accession structured facts. Recheck age and do not reuse text conclusions."""
+    p=ev.get("periodic") or {}
+    old_checked=iso(old.get("facts_checked_date"))
+    if not (old_checked and 0<=(today-old_checked).days<=7 and p.get("accession") and old.get("cik")==ev["cik"] and old.get("facts_version")==FACTS_VERSION
+            and old.get("structured_complete") and old.get("periodic")==p and isinstance(old.get("metrics"),dict)):
+        return False
+    for key in ("metrics","revenue_growth_pct","earnings_growth_pct","ocf_growth_pct","share_change_pct",
+                "financial_checks","financial_score","financial_check_count","financial_checks_total",
+                "facts_version","facts_checked_date","structured_complete","structured_positive","structured_flags","critical"):
+        ev[key]=old.get(key)
+    ev["flags"]=list(old.get("structured_flags") or [])
+    age=(today-iso(p["report_date"])).days
+    ev["financial_age_days"]=age
+    ev["status"]="FINANCIAL_SCREENED" if 0<=age<=180 else "INCOMPLETE"
+    ev["positive_screen"]=bool(ev["status"]=="FINANCIAL_SCREENED" and ev["structured_positive"] and not ev["flags"])
+    return True
+
+def retain_filing_warnings(evidence,old):
+    """Do not forget a known warning simply because today's text budget did not select the issuer."""
+    if old.get("cik")!=evidence.get("cik"):return
+    current={f["accession"] for f in [evidence.get("periodic"),evidence.get("recent_current")] if f}
+    previous=old.get("text_warnings") or {}
+    known={k:v for k,v in previous.items() if k in current and v}
+    if not known:return
+    combined=dict(evidence.get("text_warnings") or {})
+    for k,v in known.items():
+        if k not in combined:combined[k]=v
+    evidence["text_warnings"]=combined
+    evidence["flags"]=list(dict.fromkeys(evidence.get("flags",[])+[w for v in combined.values() for w in v]))
+    if evidence["flags"]:evidence["positive_screen"]=False
+
+def enrich(symbols,previous=None,review_candidates=None):
+    """Attempt all tickers, using nightly archives and bounded individual text review."""
     today=datetime.now(timezone.utc).date()
+    previous=previous or {}
+    context={"sec_status":"NOT_CONFIGURED","sec_configured":configured(),"sec_attempted":0,
+             "sec_universe":len(symbols),"sec_mapped":0,"sec_screened":0,"sec_text_reviewed":0,
+             "shortlist_count":0,"sec_checked_date":today.isoformat(),"sec_reused":0}
+    if not context["sec_configured"]:return {},context
+    client=SECClient(os.environ["SEC_RESEARCH_CONTACT"].strip(),budget=BULK_BUDGET)
+    deadline=client.deadline
     result={}
-    if not configured():
-        return result, {"sec_status":"NOT_CONFIGURED","sec_configured":False,"sec_attempted":0,"shortlist_count":len(symbols)}
-    client=SECClient(os.environ["SEC_RESEARCH_CONTACT"].strip())
+    def missing(status):return {"status":status,"flags":[],"filings":[],"positive_screen":False}
     try:
         mapping=client.ticker_map()
-    except Exception:
-        return result, {"sec_status":"SOURCE_UNAVAILABLE","sec_configured":True,"sec_attempted":0,"shortlist_count":len(symbols)}
-    attempted=0
-    stop_reason=None
-    for symbol in symbols:
-        if client.denied:
-            stop_reason="SOURCE_UNAVAILABLE"; break
-        if time.monotonic()+1>=client.deadline:
-            stop_reason="BUDGET_REACHED"; break
-        cik=mapping.get(symbol.upper().replace(".","-"))
-        if not cik:
-            result[symbol]={"status":"UNMATCHED","flags":[],"filings":[]}
-            continue
-        attempted+=1
+        mapped={s:mapping.get(s.upper().replace(".","-")) for s in symbols}
+        by_cik={}
+        for s,cik in mapped.items():
+            if cik:by_cik.setdefault(cik,[]).append(s)
+            else:result[s]=missing("UNMATCHED")
+        context["sec_mapped"]=sum(len(v) for v in by_cik.values())
+        context["sec_attempted"]=len(symbols)
+        issuer={}
         try:
-            result[symbol]=screen(client,cik,today)
-        except BudgetExceeded:
-            stop_reason="BUDGET_REACHED";break
-        except SourceDenied:
-            stop_reason="SOURCE_UNAVAILABLE";break
-        except Exception:
-            result[symbol]={"status":"UNAVAILABLE","flags":[],"filings":[],
-                            "sec_url":f"https://www.sec.gov/edgar/browse/?CIK={cik}"}
-    if client.denied: stop_reason="SOURCE_UNAVAILABLE"
-    elif time.monotonic()>=client.deadline and stop_reason is None: stop_reason="BUDGET_REACHED"
-    return result, {"sec_status":stop_reason or "COMPLETED","sec_configured":True,
-                    "sec_attempted":attempted,"shortlist_count":len(symbols),
-                    "sec_screened":sum(x.get("status")=="SCREENED" for x in result.values()),
-                    "sec_checked_date":today.isoformat()}
+            with tempfile.TemporaryDirectory(prefix="darvas-sec-") as tmp:
+                path=Path(tmp)/"submissions.zip"
+                print("Downloading SEC nightly submissions archive",flush=True)
+                download_archive(client,SUBMISSIONS_ZIP,path,deadline)
+                for cik,docs in archive_members(path,set(by_cik),deadline):
+                    if docs is None:continue
+                    try:issuer[cik]=metadata(docs,cik,today)
+                    except (ValueError,TypeError,KeyError):continue
+                path.unlink()
+                pending=set()
+                for cik,ev in issuer.items():
+                    if not ev.get("periodic"):continue
+                    old=next((previous[s] for s in by_cik[cik] if s in previous),{})
+                    oldp=old.get("periodic") or {}
+                    if old.get("cik")==cik and oldp.get("filed","")>ev["periodic"].get("filed",""):
+                        # Nightly archive may temporarily lag a known newer live filing.
+                        ev["status"]="ARCHIVE_LAG"
+                        continue
+                    if reuse_facts(ev,old,today):
+                        context["sec_reused"]+=len(by_cik[cik])
+                    else:pending.add(cik)
+                if pending:
+                    path=Path(tmp)/"companyfacts.zip"
+                    print(f"Downloading SEC companyfacts archive for {len(pending)} new/incomplete issuers",flush=True)
+                    download_archive(client,FACTS_ZIP,path,deadline)
+                    for i,(cik,facts) in enumerate(archive_members(path,pending,deadline),1):
+                        if facts is not None:
+                            try:apply_facts(issuer[cik],facts,today)
+                            except (ValueError,TypeError,KeyError,OverflowError):pass
+                        if i%500==0:print(f"SEC facts processed {i}/{len(pending)} issuers",flush=True)
+                context["sec_status"]="COMPLETED"
+        except Exception as exc:
+            # Partial results are usable only when the individual issuer has complete facts.
+            print("SEC bulk fetch/processing incomplete:",type(exc).__name__,flush=True)
+            context["sec_status"]="PARTIAL"
+        for cik,tickers in by_cik.items():
+            ev=issuer.get(cik,missing("UNAVAILABLE"))
+            for s in tickers:
+                result[s]=dict(ev)
+                retain_filing_warnings(result[s],previous.get(s,{}))
+        # Select among all positive structured candidates, not arbitrary technical winners.
+        candidates=list(review_candidates(result))[:50] if review_candidates else []
+        context["shortlist_count"]=len(candidates)
+        if candidates and not client.denied:
+            deep=SECClient(os.environ["SEC_RESEARCH_CONTACT"].strip(),budget=BUDGET_SECONDS)
+            deep.last=client.last
+            reviewed={}
+            for s in candidates:
+                cik=mapped.get(s)
+                if not cik or deep.denied or time.monotonic()+1>=deep.deadline:break
+                if cik in reviewed:continue
+                try:
+                    ev=screen(deep,cik,today)
+                    reviewed[cik]=ev
+                    # Live evidence, including negative/newer/incomplete filings, takes precedence.
+                    for ticker in by_cik[cik]:
+                        before=result[ticker]
+                        result[ticker]=dict(ev)
+                        retain_filing_warnings(result[ticker],before)
+                except (BudgetExceeded,SourceDenied):break
+                except Exception:continue
+        context["sec_text_reviewed"]=sum(e.get("filing_text_status")=="REVIEWED" for e in result.values())
+    except Exception as exc:
+        print("SEC source unavailable:",type(exc).__name__,flush=True)
+        context["sec_status"]="SOURCE_UNAVAILABLE"
+    context["sec_screened"]=sum(e.get("status") in ("SCREENED","FINANCIAL_SCREENED") for e in result.values())
+    context["sec_unmatched"]=sum(e.get("status")=="UNMATCHED" for e in result.values())
+    return result,context

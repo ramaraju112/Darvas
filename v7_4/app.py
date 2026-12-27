@@ -636,12 +636,12 @@ def v85_radar(strategy: str = "ALL", tier: str = "ALL", symbol: str = "", offset
         report,_=read_v75_report(oracle_client(),os.environ["OCI_NAMESPACE"].strip(),
                                  os.environ["OCI_BUCKET_NAME"].strip())
         if not report_matches(report,etag,expected) or not radar_ready(report):
-            return {"status":"WAITING_FOR_SCAN","message":"Waiting for the V8.5 automatic GitHub research scan of this exact snapshot."}
+            return {"status":"WAITING_FOR_SCAN","message":"Waiting for the V8.6 automatic GitHub financial research scan of this exact snapshot."}
         if SNAPSHOT_STATE["etag"]!=etag or latest_completed_session()!=expected:
             return {"status":"DATA_STALE","message":"Market snapshot changed. Reload the radar after synchronization."}
         return {"status":"READY","report":radar_view(report,strategy,tier,symbol,offset,limit)}
     except Exception:
-        logging.exception("Unable to read saved V8.5 opportunity radar")
+        logging.exception("Unable to read saved V8.6 opportunity radar")
         return {"status":"UNAVAILABLE","message":"Saved radar unavailable. Check GitHub scan logs."}
 
 @app.get('/api/v75/scan')

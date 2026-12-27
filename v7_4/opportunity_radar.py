@@ -1,9 +1,12 @@
-"""V8.5 research prioritization. Pure, deterministic scoring; no trading decisions."""
+"""V8.6 research prioritization. Pure, deterministic scoring; no trading decisions."""
 from collections import Counter
 import math
 import numpy as np
 
-VERSION = "v85-radar-1"
+VERSION = "v86-radar-1"
+MUST_SCORE = 75
+ATTRACTIVE_SCORE = 65
+EXTREME_RVOL = 10
 MIN_PRICE = 2.0
 MIN_DOLLAR_VOLUME = 500_000
 STRONG_DOLLAR_VOLUME = 2_000_000
@@ -58,7 +61,7 @@ def technical(row):
         strategy = "BOTH"
     score = round(max(c_score if cs else 0, r_score if rs else 0),1)
     base = dict(technical_score=score, strategy=strategy, classic_strength=cs,
-                recovery_strength=rs, metrics=m)
+                recovery_strength=rs, classic_score=c_score if cs else 0, recovery_score=r_score if rs else 0, metrics=m)
     if not m or any(finite(m.get(k)) is None for k in ("price","avg_dollar_volume20","atr14_pct")):
         return dict(base, tier="BLOCKED", reasons=["Liquidity/price data unavailable."])
     if m.get("zero_volume"):
@@ -78,9 +81,13 @@ def technical(row):
         return dict(base, tier="SPECULATIVE", reasons=concerns)
     return dict(base, tier="DEVELOPING", reasons=["Technical candidate; financial and filing review required."])
 
+def qualifies(t,min_stage,min_score):
+    return any(t.get(k+"_strength",0)>=min_stage and t.get(k+"_score",0)>=min_score
+               for k in ("classic","recovery"))
+
 def combine(row, evidence=None):
     t = technical(row)
-    evidence = evidence or {"status":"NOT_SHORTLISTED", "flags":[], "filings":[]}
+    evidence = evidence or {"status":"UNAVAILABLE", "flags":[], "filings":[]}
     out = dict(t, evidence=evidence)
     tier = t["tier"]
     if tier in ("BLOCKED","NO_SETUP"):
@@ -93,18 +100,23 @@ def combine(row, evidence=None):
         return out
     if tier == "SPECULATIVE":
         return out
-    if evidence.get("status") != "SCREENED":
+    if evidence.get("status") not in ("SCREENED","FINANCIAL_SCREENED"):
         out["reasons"] = ["Technical candidate; SEC financial evidence missing, incomplete or out of date."]
         return out
     if not evidence.get("positive_screen"):
-        out["reasons"] = ["SEC facts do not pass every conservative financial check."]
+        out["reasons"] = ["SEC facts do not pass every conservative core financial check."]
         return out
     m=t["metrics"]; rvol=finite(m.get("rvol20")) or 0
-    strength=max(t["classic_strength"], t["recovery_strength"])
-    if strength == 4 and t["technical_score"]>=65 and rvol>=1.2 and m["avg_dollar_volume20"]>=STRONG_DOLLAR_VOLUME:
-        out.update(tier="MUST_CHECK",reasons=["Strong qualifying technical stage, liquidity and positive limited SEC financial screen. Manual catalyst/corporate-action review still required."])
-    elif strength>=3 and t["technical_score"]>=50 and rvol>=1:
-        out.update(tier="ATTRACTIVE",reasons=["Qualifying technical stage and positive limited SEC financial screen. Manual review still required."])
+    strong=qualifies(t,4,MUST_SCORE)
+    attractive=qualifies(t,3,ATTRACTIVE_SCORE)
+    if rvol>=EXTREME_RVOL:
+        out["reasons"] = ["Unusual relative volume (10x or greater); verify news, corporate actions and price/volume quality before promotion."]
+    elif t["technical_score"]<ATTRACTIVE_SCORE:
+        out["reasons"] = ["Financial screen passed; technical score below 65. Green requires a stronger setup."]
+    elif strong and rvol>=1.2 and m["avg_dollar_volume20"]>=STRONG_DOLLAR_VOLUME and evidence.get("status")=="SCREENED":
+        out.update(tier="MUST_CHECK",reasons=["Technical score at least 75; strong stage, liquidity, positive core financial screen and limited filing-text review. Independently verify catalysts and corporate actions."])
+    elif attractive and rvol>=1:
+        out.update(tier="ATTRACTIVE",reasons=["Technical score at least 65; qualifying stage and positive core financial screen. "+("Limited filing-text review completed." if evidence.get("status")=="SCREENED" else "Full filing-text review pending.")+" Research only."])
     else:
         out.update(reasons=["Financial screen passed; setup or relative volume has not reached high-priority thresholds."])
     return out
@@ -124,6 +136,18 @@ def shortlisted(rows, max_each=20, speculative=10):
     for r,_ in candidates[:speculative]:
         chosen[r["symbol"]]=r
     return list(chosen)
+
+def text_review_candidates(rows,evidence,limit=50):
+    candidates=[]
+    for row in rows:
+        ev=evidence.get(row["symbol"])
+        ranked=combine(row,ev)
+        if ranked["tier"]!="ATTRACTIVE":continue
+        m=ranked["metrics"]
+        dark=(qualifies(ranked,4,MUST_SCORE) and (m.get("rvol20") or 0)>=1.2 and
+              m["avg_dollar_volume20"]>=STRONG_DOLLAR_VOLUME)
+        candidates.append((not dark,-ranked["technical_score"],-m["avg_dollar_volume20"],row["symbol"]))
+    return [item[-1] for item in sorted(candidates)[:limit]]
 
 def radar_ready(report):
     return bool(report and report.get("radar_version")==VERSION and isinstance(report.get("radar_context"),dict)

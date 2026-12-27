@@ -13,7 +13,7 @@ import tempfile
 import numpy as np
 import pandas as pd
 from engines.v75 import VERSION, classic, recovery
-from opportunity_radar import VERSION as RADAR_VERSION, market_metrics, shortlisted, combine, radar_ready
+from opportunity_radar import VERSION as RADAR_VERSION, market_metrics, text_review_candidates, combine, radar_ready
 import sec_research
 from market_snapshot import market_stats, latest_completed_session, freshness_status, utc_now
 
@@ -150,22 +150,38 @@ def summarize(report):
             "recovery":ranked(recovery_rows,"recovery","score"),"declines":ranked(decline,"recovery","prior_decline_pct"),
             "problems":problems[:TOP_LIMIT]}
 
-def attach_radar(report):
-    symbols=shortlisted(report["results"])
-    try:
-        evidence, context=sec_research.enrich(symbols)
-    except Exception:
-        # SEC failures never prevent publication of the unchanged technical scan.
-        evidence={}
-        context={"sec_status":"SOURCE_UNAVAILABLE","sec_configured":sec_research.configured(),
-                 "sec_attempted":0,"shortlist_count":len(symbols)}
-    for row in report["results"]:
-        ev=evidence.get(row["symbol"])
-        if ev is None and row["symbol"] in symbols:
-            ev={"status":context["sec_status"],"flags":[],"filings":[]}
+def attach_radar(report,previous=None):
+    rows=report["results"]
+    symbols=[row["symbol"] for row in rows]
+    cache={}
+    if radar_ready(previous):
+        cache={r["symbol"]:r["radar"].get("evidence",{}) for r in previous["results"]}
+    old_context=(previous or {}).get("radar_context") or {}
+    same_day=(sec_research.configured() and old_context.get("sec_status")=="COMPLETED"
+              and old_context.get("sec_checked_date")==datetime.now(timezone.utc).date().isoformat()
+              and set(cache)==set(symbols))
+    if same_day:
+        # More than one successful sync per UTC day need not re-download both nightly archives.
+        evidence=cache
+        context=dict(old_context,reused_same_day=True)
+        print("Reusing today's full-universe SEC evidence; no duplicate archive download",flush=True)
+    else:
+        try:
+            evidence, context=sec_research.enrich(symbols,cache,lambda ev:text_review_candidates(rows,ev))
+        except Exception:
+            evidence={}
+            context={"sec_status":"SOURCE_UNAVAILABLE","sec_configured":sec_research.configured(),
+                     "sec_attempted":0,"sec_universe":len(symbols),"shortlist_count":0}
+    for row in rows:
+        ev=evidence.get(row["symbol"]) or {"status":context["sec_status"],"flags":[],"filings":[]}
         row["radar"]=combine(row,ev)
+    context["sec_universe"]=len(symbols)
     context["sec_available"]=len(evidence)
-    context["sec_screened"]=sum(e.get("status")=="SCREENED" for e in evidence.values())
+    context["sec_screened"]=sum(e.get("status") in ("SCREENED","FINANCIAL_SCREENED") for e in evidence.values())
+    context.setdefault("sec_text_reviewed",0)
+    context.setdefault("sec_mapped",0)
+    context.setdefault("sec_reused",0)
+    context.setdefault("sec_unmatched",0)
     report["radar_context"]=context
     report["radar_version"]=RADAR_VERSION
     if not radar_ready(report):
@@ -183,28 +199,40 @@ def run(client, namespace, bucket, expected):
     existing, report_etag=read_saved(client,namespace,bucket)
     if (report_matches(existing,etag,expected) and radar_ready(existing)
         and existing["radar_context"].get("sec_configured")==sec_research.configured()
-        and existing["radar_context"].get("sec_status")!="SOURCE_UNAVAILABLE"):
+        and (not sec_research.configured() or
+             (existing["radar_context"].get("sec_status")=="COMPLETED"
+              and existing["radar_context"].get("sec_checked_date")==datetime.now(timezone.utc).date().isoformat()))):
         print("Saved scan and radar already match latest production snapshot",flush=True)
         return "UP_TO_DATE", summarize(existing)
-    with tempfile.TemporaryDirectory() as folder:
-        path=Path(folder)/"production.db"
-        obj=client.get_object(namespace,bucket,SNAPSHOT_KEY,if_match=etag)
-        if obj.headers.get("etag")!=etag:
-            raise ValueError("Production identity changed during download")
-        with path.open("wb") as f:
-            for chunk in obj.data.raw.stream(1024*1024,decode_content=False):
-                f.write(chunk)
-        if path.stat().st_size!=size:
-            raise ValueError("Production snapshot download incomplete")
-        # A read-only query avoids a full scan on stale snapshots; build_report validates integrity.
-        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as db:
-            newest=db.execute("SELECT MAX(b.day) FROM bars b JOIN market_universe u ON u.symbol=b.symbol WHERE u.active=1 AND u.eligible=1").fetchone()[0]
-        if newest!=expected:
-            print(f"Waiting for production session {expected}; available {newest}",flush=True)
-            return "WAITING_FOR_CURRENT_SNAPSHOT", None
-        report=build_report(path,etag,expected)
-    attach_radar(report)
-    payload=gzip.compress(json.dumps(report,allow_nan=False,separators=(",",":")).encode(),compresslevel=5)
+    if report_matches(existing,etag,expected) and all("radar_metrics" in r or r.get("status")!="SHADOW_RESEARCH_ONLY" for r in existing["results"]):
+        # Copy row containers: previous evidence is needed for accession-matched reuse.
+        report=dict(existing,results=[dict(r) for r in existing["results"]],generated_utc=utc_now())
+        print("Reusing verified technical scan; refreshing financial evidence",flush=True)
+    else:
+        report=None
+    if report is None:
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"production.db"
+            obj=client.get_object(namespace,bucket,SNAPSHOT_KEY,if_match=etag)
+            if obj.headers.get("etag")!=etag:
+                raise ValueError("Production identity changed during download")
+            with path.open("wb") as f:
+                for chunk in obj.data.raw.stream(1024*1024,decode_content=False):
+                    f.write(chunk)
+            if path.stat().st_size!=size:
+                raise ValueError("Production snapshot download incomplete")
+            # A read-only query avoids a full scan on stale snapshots; build_report validates integrity.
+            with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as db:
+                newest=db.execute("SELECT MAX(b.day) FROM bars b JOIN market_universe u ON u.symbol=b.symbol WHERE u.active=1 AND u.eligible=1").fetchone()[0]
+            if newest!=expected:
+                print(f"Waiting for production session {expected}; available {newest}",flush=True)
+                return "WAITING_FOR_CURRENT_SNAPSHOT", None
+            report=build_report(path,etag,expected)
+    attach_radar(report,existing)
+    raw=json.dumps(report,allow_nan=False,separators=(",",":")).encode()
+    if len(raw)>MAX_JSON:
+        raise ValueError("Expanded report exceeds bounded storage size")
+    payload=gzip.compress(raw,compresslevel=5)
     if len(payload)>MAX_COMPRESSED:
         raise ValueError("Report exceeds bounded storage size")
     if client.head_object(namespace,bucket,SNAPSHOT_KEY).headers["etag"]!=etag:
@@ -233,9 +261,13 @@ def main():
                   f"- Classic qualifying: {report['classic_count']}",f"- Recovery emerging/stabilizing: {report['recovery_count']}",
                   f"- Incomplete, stale or errors: {report['problem_count']}"]
         if report.get("radar_context"):
-            lines += ["\n# V8.5 Opportunity Radar",
+            lines += ["\n# V8.6 Full Market Financial Intelligence",
                       f"- SEC screening: {report['radar_context']['sec_status']}",
-                      f"- SEC shortlisted: {report['radar_context']['shortlist_count']}",
+                      f"- SEC universe: {report['radar_context']['sec_universe']}",
+                      f"- SEC mapped: {report['radar_context']['sec_mapped']}",
+                      f"- Structured facts reused: {report['radar_context']['sec_reused']}",
+                      f"- Deep text candidates: {report['radar_context']['shortlist_count']}",
+                      f"- Limited filing texts reviewed: {report['radar_context']['sec_text_reviewed']}",
                       f"- SEC screened: {report['radar_context']['sec_screened']}",
                       *[f"- {key}: {count}" for key,count in sorted(report['radar_counts'].items())]]
     print("\n".join(lines))
